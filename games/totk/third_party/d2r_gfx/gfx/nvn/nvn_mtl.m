@@ -64,6 +64,7 @@ static _Atomic int g_mesh_trace_frames;
 #include "totk_shader_contrib.h"   // totk_contrib_list_row (pso_contribute)
 #include "totk_mfx.h"
 #include "totk_mfx_up.h"
+#include "mfx_target.h"   // the fixed size MetalFX upscales to (packed w << 16 | h, 0 = the window)
 #include "totk_taa.h"
 #include "../../../../zeldaVR/runtime/vr_camera.h"   // zeldaVR diagnostics read the first-person state
 #include "../../../../zeldaVR/gfx/totk_vr.h"
@@ -81,6 +82,7 @@ static _Atomic int g_mesh_trace_frames;
 #include "totk_hdr_present.h"
 extern int front_hdr_enabled(void) __attribute__((weak_import));
 extern void front_hdr_present_mode(int enabled) __attribute__((weak_import));
+extern void front_hdr_present_headroom(float peak) __attribute__((weak_import));
 extern float front_hdr_headroom(void) __attribute__((weak_import));
 #include "totk_sysload.h"
 #include "totk_state_report.h"   // TOTK_STATE_REPORTING: the game's states for Apple's performance tools (macOS 27)
@@ -1887,6 +1889,7 @@ void mtl_sub_begin(void) {
 }
 
 static void rp_end_from(const char *file, int line);
+static int g_mtk_pass_mesh, g_mtk_pass_plain;   // OOT_MESH_PASS_SPLIT=2 (nvn_mesh_tasks.inc): the open pass holds a mesh / an ordinary draw
 #define rp_end() rp_end_from(__FILE__, __LINE__)   // passdump records which call site ended a render pass
 static void mesh_batch_prefetch(void);   // nvn_mesh_batch.inc: mesh indirect-argument batches for the pass about to open
 extern int g_frz_on; static int g_frz_state;   // 世界冻结：本帧锁存的状态（0 正常 / 1 完整帧 / 2 冻结帧），见 frz_op 上方的说明 | World freeze: the state latched for this frame (0 normal / 1 full frame / 2 frozen frame), see the note above frz_op
@@ -2015,6 +2018,112 @@ typedef struct { char kind; uint32_t w, h, fmt, nc, nload, nstore, depth, dispat
 #define PT_MAX 2048
 static _Atomic uint64_t g_cur_frame; static uint64_t g_stat_draw, g_stat_pass;   // tentative declarations, defined further down
 static _Atomic uint64_t g_stat_views;   // texture views made for texture ids (mtl_view_stats; the long-frame log's detail)
+/* A one-off GPU result read before the GPU wrote it (TOTK_SYNC_LAG). The game reads what the GPU wrote into a pool after
+   nvnMemoryPoolInvalidateMappedRange. With the sync lag its wait for the newest submission settles for the one before,
+   so a range that a shader write, buffer copy or texture-to-buffer copy of the newest submission covers still holds the
+   bytes from before that write. A range the game reads every frame gets its result one frame late: that is what the sync
+   lag trades for speed. A range read once gets stale bytes: Tears of the Kingdom builds each Ultrahand glue from two
+   128064-byte buffers that GPU shaders write (compute 32c256cd71e35a22, draw e3fb0bb58a691e10), and with stale bytes the
+   glue showed as a flat green blob away from the joint (2026-11-24); its one-pixel readbacks (a ring of 64-byte slots, about one read in 12 frames)
+   read zeros or the slot's previous round. So a range the game did not read in an earlier frame of the last 64 waits for
+   the newest committed GPU write that covers it.
+   Waiting for the whole submission held the game up to one GPU frame per read (idle p95 24 -> 35 ms). So the 16 KiB pages
+   of such reads are remembered, and a GPU write into one of them ends its command buffer (after the dispatch, or for a
+   draw at the next pass boundary) and signals a writer ticket (writer_boundary_seal): the read waits for that ticket only
+   (idle: 432 waits, 0.3 ms each, against 17 ms for the submission). A range the game then reads every frame is forgotten
+   again, so steady readers cause no extra commits.
+   On while the sync lag is on, except in Breath of the Wild; TOTK_READBACK_WAIT=0|1 and the runtime "flag readback_wait
+   0|1" override it. TOTK_READBACK_LOG=1 (diagnostic) logs each such read and a summary. */
+typedef struct { uint64_t lo, hi, fence, frame, ticket; const char *key; char kind, seal; } rb_ent;   // key: the writing shader (storage writes); seal: a ticket follows the dispatch
+typedef struct { uint64_t lo, n, first, last; } rb_read;
+#define RB_N 4096
+#define RB_READS 512
+#define RB_PAGES 256
+static rb_ent g_rb[RB_N]; static rb_read g_rb_reads[RB_READS]; static uint64_t g_rb_page[RB_PAGES], g_rb_page_t[RB_PAGES]; static pthread_mutex_t g_rb_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_rb_calls, g_rb_steady, g_rb_oneoff, g_rb_waits, g_rb_wait_ns, g_rb_twaits, g_rb_twait_ns, g_rb_timeouts, g_rb_evicted, g_rb_seals; static unsigned g_rb_logged;
+static _Atomic int g_rb_wait = -2;   // -1 automatic (with the sync lag), 0 off, 1 on
+static int g_rb_draw_seal;   // a draw wrote a range read once before: chunk_maybe_split seals at the next pass boundary
+extern int nvn_sync_lag_active(void);   // hle_nvn.c
+static int rb_log_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("TOTK_READBACK_LOG"); on = e && atoi(e) > 0; } return on; }
+static int rb_wait_on(void) {
+    int v = atomic_load(&g_rb_wait);
+    if (v == -2) { const char *e = getenv("TOTK_READBACK_WAIT"); v = e ? atoi(e) > 0 : -1; atomic_store(&g_rb_wait, v); }
+#ifdef GAME_BOTW
+    return v == 1;
+#else
+    return v == 1 || (v == -1 && nvn_sync_lag_active());
+#endif
+}
+static int rb_on(void) { return rb_wait_on() || rb_log_on(); }
+static int rb_page_hit(uint64_t a, uint64_t n) {   // g_rb_mu held
+    for (uint64_t pg = a >> 14; pg <= (a + n - 1) >> 14; pg++) for (int i = 0; i < RB_PAGES; i++) if (g_rb_page[i] == pg + 1) return 1;
+    return 0;
+}
+static void rb_page_set(uint64_t a, uint64_t n, int learn, uint64_t now) {   // g_rb_mu held
+    for (uint64_t pg = a >> 14, k = 0; pg <= (a + n - 1) >> 14 && k < 16; pg++, k++) {
+        int at = -1, old = 0;
+        for (int i = 0; i < RB_PAGES; i++) { if (g_rb_page[i] == pg + 1) { at = i; break; } if (g_rb_page_t[i] < g_rb_page_t[old]) old = i; }
+        if (learn) { if (at < 0) at = old; g_rb_page[at] = pg + 1; g_rb_page_t[at] = now; }
+        else if (at >= 0) g_rb_page[at] = g_rb_page_t[at] = 0;
+    }
+}
+static void rb_note(uint64_t a, uint64_t n, char kind, const char *key) {   // the submission being encoded writes [a, a+n) on the GPU ('W': a compute dispatch)
+    if (!rb_on() || !a || !n || n > (1u << 20)) return;
+    uint64_t f = __atomic_load_n(&g_fence, __ATOMIC_RELAXED) + 1, fr = atomic_load(&g_cur_frame), done = __atomic_load_n(&g_done, __ATOMIC_ACQUIRE);
+    unsigned h = (unsigned)((((a >> 4) ^ (n << 7)) * 0x9E3779B97F4A7C15ull) >> 52) % RB_N;
+    pthread_mutex_lock(&g_rb_mu);
+    rb_ent *slot = NULL;
+    for (unsigned k = 0; k < 8; k++) { rb_ent *e = &g_rb[(h + k) % RB_N]; if (e->lo == a && e->hi == a + n) { slot = e; break; } if (!slot && e->fence <= done) slot = e; }
+    if (!slot) { slot = &g_rb[h]; g_rb_evicted++; }   // 8 live ranges in a row: the first is dropped
+    char seal = (kind == 'W' || kind == 'w') && rb_page_hit(a, n);
+    *slot = (rb_ent){a, a + n, f, fr, 0, key, kind, seal};
+    pthread_mutex_unlock(&g_rb_mu);
+    if (seal && kind == 'W') g_raw_writer_needs_seal = 1;   // the encode thread: writer_boundary_seal ends the command buffer after this dispatch
+    else if (seal) g_rb_draw_seal = 1;   // a draw: chunk_maybe_split seals at the next pass boundary
+}
+static void rb_sealed(uint64_t ticket) {   // writer_boundary_seal: this submission's sealed writes so far complete with the ticket
+    uint64_t f = g_fence + 1;
+    pthread_mutex_lock(&g_rb_mu);
+    for (int i = 0; i < RB_N; i++) if (g_rb[i].seal && !g_rb[i].ticket && g_rb[i].fence == f) { g_rb[i].ticket = ticket; g_rb_seals++; }
+    pthread_mutex_unlock(&g_rb_mu);
+}
+/* Game thread, at nvnMemoryPoolInvalidateMappedRange: the fence to wait for before the game reads [p, p+n) (0: none), and
+   in *ticket the writer ticket that suffices when every pending write of the range has one. */
+uint64_t mtl_pool_read_check(const uint8_t *p, uint64_t n, uint64_t *ticket) {
+    *ticket = 0;
+    if (!rb_on() || !p || !n) return 0;
+    uint64_t a = (uint64_t)(uintptr_t)p, done = __atomic_load_n(&g_done, __ATOMIC_ACQUIRE), last = __atomic_load_n(&g_fence, __ATOMIC_RELAXED), fr = atomic_load(&g_cur_frame);
+    pthread_mutex_lock(&g_rb_mu);
+    rb_read *r = &g_rb_reads[0]; int found = 0;
+    for (int i = 0; i < RB_READS; i++) { rb_read *x = &g_rb_reads[i]; if (x->lo == a && x->n == n) { r = x; found = 1; break; } if (x->last < r->last) r = x; }
+    if (!found || fr > r->last + 64) *r = (rb_read){a, n, fr, fr};
+    int steady = r->first < fr; r->last = fr;
+    rb_ent h = {0}; int nh = 0, untick = 0; uint64_t tk = 0;
+    for (int i = 0; i < RB_N; i++) { const rb_ent *e = &g_rb[i]; if (e->fence > done && e->lo < a + n && e->hi > a) { if (!nh++ || e->fence > h.fence) h = *e; if (e->ticket) tk = MAX(tk, e->ticket); else untick = 1; } }
+    uint64_t c = ++g_rb_calls, wait = 0; int log = 0;
+    if (steady) { if (nh) g_rb_steady++; rb_page_set(a, n, 0, fr); }   // a steady reader: its pages need no seal
+    else if (nh) {
+        g_rb_oneoff++; rb_page_set(a, n, 1, fr);
+        log = rb_log_on() && g_rb_logged < 2000; g_rb_logged += log;
+        if (rb_wait_on() && h.fence <= last) { wait = h.fence; if (!untick) *ticket = tk; }
+    }
+    pthread_mutex_unlock(&g_rb_mu);
+    if (log) MLOG("[readback] F%llu one-off read of %#llx+%llu before the GPU wrote it: %d pending writes, newest %c %#llx+%llu by %.16s encoded in F%llu, fence %llu, done %llu, last committed %llu%s",
+                  (unsigned long long)fr, (unsigned long long)a, (unsigned long long)n, nh, h.kind, (unsigned long long)h.lo, (unsigned long long)(h.hi - h.lo), h.key && *h.key ? h.key : "-",
+                  (unsigned long long)h.frame, (unsigned long long)h.fence, (unsigned long long)done, (unsigned long long)last, !wait ? "" : *ticket ? ", waits for its writer ticket" : ", waits for the submission");
+    if (rb_log_on() && !(c & (c - 1)) && c >= 1024)
+        MLOG("[readback] F%llu %llu invalidates; read before the GPU wrote them: %llu steady, %llu one-off; waits for a submission %llu (%.1f ms), for a writer ticket %llu (%.1f ms), %llu timed out; sealed writes %llu; write ranges dropped %llu",
+             (unsigned long long)fr, (unsigned long long)c, (unsigned long long)g_rb_steady, (unsigned long long)g_rb_oneoff, (unsigned long long)g_rb_waits, g_rb_wait_ns / 1e6,
+             (unsigned long long)g_rb_twaits, g_rb_twait_ns / 1e6, (unsigned long long)g_rb_timeouts, (unsigned long long)g_rb_seals, (unsigned long long)g_rb_evicted);
+    return wait;
+}
+void mtl_pool_read_wait(uint64_t fence, uint64_t ticket) {   // game thread, after mtl_pool_read_check (the caller has given up its guest core)
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    int ok = ticket && g_writer_event ? [g_writer_event waitUntilSignaledValue:ticket timeoutMS:1000] : mtl_wait(fence, 1000000000ull);
+    uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+    pthread_mutex_lock(&g_rb_mu); if (ticket) { g_rb_twaits++; g_rb_twait_ns += ns; } else { g_rb_waits++; g_rb_wait_ns += ns; } g_rb_timeouts += !ok; pthread_mutex_unlock(&g_rb_mu);
+    if (!ok) MLOG("【红】[readback] a wait for a GPU write timed out after %.0f ms", ns / 1e6);
+}
 static id<MTL4CounterHeap> g_pt_heap; static pt_ent *g_pt; static int g_pt_n, g_pt_key_pending;
 static long g_pt_f0 = -2, g_pt_f1, g_pt_stride = 1;
 static _Atomic int g_pt_request = -1;
@@ -2840,6 +2949,7 @@ void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n) {
     pend_note(dst, n, (const void *)(uintptr_t)src, 1); pd_xfer("copy", src, dst, n);
     gpu_read_input(src, n, "copy-src", 'c');   // OOT_RACE_CHECK / OOT_GPU_READ_FENCE: the GPU reads the source at execution
     usnap_drop(dst, n);   // TOTK: later readers see the copied bytes (memory, on the GPU timeline)
+    rb_note(dst, n, 'c', NULL);   // TOTK_READBACK_LOG
     anom_note_xfer('Y', src, dst, n, NULL);   // TOTK_ANOMALY
     void *sb, *db; uint64_t so, dof;
     if (!mtl_addr(src, n, &sb, &so) || !mtl_addr(dst, n, &db, &dof))
@@ -3370,6 +3480,7 @@ static int ub_skip(const char *key) {   // 本相要不要丢掉这个片元着�
 static _Atomic int g_hdr_frame_enabled;
 static _Atomic int g_hdr_shader_failed;
 static int g_hdr_draw_native;
+static int g_hdr_draw_rgb_only;   /* the companion stands in for a format without alpha (R11G11B10F): Ad reads as one */
 static TotkHDRUniform g_hdr_frame_uniform;
 static float g_hdr_frame_peak=1;
 void mtl_set_frame(uint64_t f) {
@@ -3589,8 +3700,10 @@ static void mtl_sub_split_done(dispatch_semaphore_t completed) {
         g_fc_t[1] += fc0 - g_fc_snap_end; g_fc_t[2] += wait; g_fc_t[3] += fc2 - (early ? fc0 : fc1); g_fc_t[4] += fc3 - fc2; g_fc_t[5] += fc4 - fc3 - (early ? wait : 0); g_fc_n++; }
 }
 static void mtl_sub_split(void) { mtl_sub_split_done(nil); }
+static void writer_boundary_seal(void);
 // Called where a new encoder is about to be opened and none is open.
 static void chunk_maybe_split(void) {
+    if (g_rb_draw_seal && g_cb && !g_enc && !g_frz_on && !tbdr_on() && !pt_active()) { g_rb_draw_seal = 0; g_raw_writer_needs_seal = 1; writer_boundary_seal(); }
     if (!g_chunk_size || !g_cb || g_enc || g_frz_on || tbdr_on() || pt_active()) return;
     if (g_stat_draw - g_chunk_mark < (uint64_t)(g_sub_chunks ? g_chunk_size : g_chunk_first)) return;
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
@@ -4179,11 +4292,20 @@ static int diag_shader_prefix_csv_matches(const char *key,const char *prefixes) 
 }
 static void dead_stat_print(unsigned long long frame);
 static void function_cache_set(int on);   // below, with function_cache_on
-/* Tears of the Kingdom 1.4.3's "4K, MetalFX to 5K" picture preset (game_patches_v143.c, PR #2240): set as a flag by
-   that runtime, read by output_upscale; 0 in every other game, which never sets it. */
-static _Atomic int g_mfx_5k_output;
+/* The fixed size MetalFX upscales to (Tears of the Kingdom 1.4.3's "4K, MetalFX to 5K" preset, game_patches_v143.c, PR #2240):
+   set as a flag by that runtime, read by output_upscale; packed w << 16 | h, 0 (the window) in every other game, which never sets it. */
+static _Atomic uint32_t g_mfx_target;
+/* Same-pass depth snapshot: skip the copy when the draw only tests stencil and writes nothing.
+   Atomic so "flag dsnap_skip_ro 0|1" can A/B it without a restart; defined here so the flag
+   parser and the draw path (far below) see the same object. */
+_Atomic int g_dsnap_skip_ro = 1;
 void dm_gfx_set_flag(const char *name, int v) {
-    if (!strcmp(name, "mfx_5k_output")) { atomic_store(&g_mfx_5k_output, v != 0); return; }
+    if (!strcmp(name, "dsnap_skip_ro")) {
+        atomic_store(&g_dsnap_skip_ro, v != 0);
+        extern unsigned long long g_dsnap_ro_skips;
+        MLOG("[dsnap] skip read-only snapshots=%d (skipped so far %llu)", v != 0, g_dsnap_ro_skips); return;
+    }
+    if (!strcmp(name, "mfx_target")) { atomic_store(&g_mfx_target, (uint32_t)v); return; }
     if (!strcmp(name,"heap_reuse")) { atomic_store(&g_rt_heap_on,v!=0); retire_idle_kick(); MLOG("[heap-reuse] enabled=%d",v!=0); return; }
     if (!strcmp(name,"record_compact")) { extern void nvn_record_compact_set(int) __attribute__((weak_import)); if(nvn_record_compact_set)nvn_record_compact_set(v); MLOG("[record-compact] enabled=%d",v!=0); return; }
     if (!strcmp(name,"buffer_reuse")) { buffer_reuse_set(v); buffer_reuse_report(); return; }
@@ -4227,10 +4349,12 @@ void dm_gfx_set_flag(const char *name, int v) {
     if (!strcmp(name,"vr_head_only")){extern void vr_head_only_set(int on);vr_head_only_set(v!=0);return;}
 #if defined(GAME_OOT) && TARGET_OS_OSX
     if (!strcmp(name, "vr_sword_follow")) { extern void oot_sword_follow_set(int on); oot_sword_follow_set(v); return; }   // 0: the sword's actor stays where the game puts it
+    if (!strncmp(name, "vr_opt_", 7)) { extern void vr_option_set_named(const char *option, int value); vr_option_set_named(name + 7, v); return; }   // a VR page option by its name (tests)
     if (!strcmp(name, "vr_keep_whole")) { extern void oot_keep_whole_set(int on); oot_keep_whole_set(v); return; }         // 0: the game may fade Link in first person
     if (!strcmp(name, "vr_arm_per_draw")) { extern void oot_arm_set_per_draw(int on); oot_arm_set_per_draw(v); return; }   // diagnostic: the arms read the controllers at every draw
     if (!strcmp(name, "vr_arm_jitter")) { extern void oot_arm_set_jitter(int on); oot_arm_set_jitter(v); return; }         // diagnostic: each reading moves the hands 1 mm
     if (!strcmp(name, "vr_body_trace")) { extern void oot_body_trace_next(long n); oot_body_trace_next(v); return; }   // diagnostic: Link's draws and what first person decided, for <v> frames
+    if (!strcmp(name, "vr_worn_trace")) { extern void oot_worn_trace_next(long n); oot_worn_trace_next(v); return; }   // diagnostic: draws near Link that are not his body, once each, for <v> frames
 #endif
     if (!strcmp(name, "vr_fp")) { vr_set_first_person(v); return; }    // first person 1 / third person 0
     if (!strcmp(name, "vr_eye")) { vr_set_eye_cm(v); return; }         // first person: eye height in cm
@@ -4420,6 +4544,7 @@ void dm_gfx_set_flag(const char *name, int v) {
     if (!strcmp(name, "taa_fast")) { taa_set_fast(v < 0 ? !taa_fast_enabled() : v); MLOG("[flag] taa_fast = %d", taa_fast_enabled()); return; }   // edge smoothing's resolve, for in-session A/B
     if (!strcmp(name, "occl_visible")) { atomic_store(&g_occl_vis, v); MLOG("[flag] occl_visible = %d", v); return; }
     if (!strcmp(name, "drvfill")) { atomic_store(&g_drvfill_on, v != 0); MLOG("[flag] drvfill = %d", v != 0); return; }
+    if (!strcmp(name, "readback_wait")) { atomic_store(&g_rb_wait, v != 0); MLOG("[flag] readback_wait = %d", v != 0); return; }
     if (!strcmp(name, "ubo_snapshot")) { (void)usnap_on(); atomic_store(&g_usnap_on, v != 0); MLOG("[flag] ubo_snapshot = %d", v != 0); return; }
     if (ssao_flag(name, v)) return;
     MLOG("【红】unknown runtime flag %s", name);
@@ -7012,7 +7137,7 @@ static void rp_end_from(const char *rp_file, int rp_line) { if (g_enc) {
     int ranged=g_rt_range_active && !g_rt_range_pending;
 #endif
     if (totk_tl_on()) totk_tl(TL_PASS_END, g_stat_pass, g_stat_draw - g_pass_draw0);
-    sd_finish(); enc_r_end(g_enc); g_oot_bar_pass = g_oot_bar_writes = g_oot_bar_order = 0; zskip_commit_clears(); g_enc = nil; g_rt_merged = 0; g_lay.active = 0;
+    sd_finish(); enc_r_end(g_enc); g_mtk_pass_mesh = g_mtk_pass_plain = 0; g_oot_bar_pass = g_oot_bar_writes = g_oot_bar_order = 0; zskip_commit_clears(); g_enc = nil; g_rt_merged = 0; g_lay.active = 0;
 #if !defined(GAME_BOTW) && !defined(GAME_NS2)   /* TOTK: the colour snapshot (csnap) */
     csnap_clear();   // nothing between two passes reads the copy
 #endif
@@ -7236,7 +7361,7 @@ static int mfx_ui_vs(const char *key) {
    that scene (squeezed, Link turns into a black silhouette). The canvas is learned as for TOTK_MFX (canvas_learn,
    uw_note_present); g_uw_ui: this frame's UI has begun. */
 extern float runtime_aspect_now(void) __attribute__((weak_import));
-static int metalfx_5k_output(void) { return atomic_load_explicit(&g_mfx_5k_output, memory_order_relaxed); }   // dm_gfx_set_flag
+static uint32_t mfx_target(void) { return atomic_load_explicit(&g_mfx_target, memory_order_relaxed); }   // dm_gfx_set_flag
 #include "totk_ui_squeeze.h"
 static int g_uw_ui;
 _Atomic long g_uw_log;   // diagnostic "flag uw_log <frames>": log the canvas draws of that many frames
@@ -8567,13 +8692,13 @@ static NvShader *shader_load_mode(NSString *pc, int stage, int archive_compute) 
         if (rt) totk_rt_variant_broken(pc);
         return nil;
     }
-    /* HDR / EDR (PR #1129, Mac 1.4.3): the scene compose and the post shader get an HDR twin (hdr_fn) next to the shipped
+    /* HDR / EDR (PR #1129, Mac 1.4.3; Breath of the Wild 1.9.0: its compose only): the scene compose and the post shader get an HDR twin (hdr_fn) next to the shipped
        function. fn stays the game's, so with HDR off every pipeline, key and binding is the one without HDR; a pipeline
        takes the twin only when HDR is on for its frame (PSO_HDR in its key). */
     if (totk_hdr_available() && stage == 1 && full) {
-        int kind = [pc hasPrefix:@TOTK_HDR_COMPOSE_KEY] ? 1 : [pc hasPrefix:@TOTK_HDR_POST_KEY] ? 2 : 0;
+        int kind = hdr_twin_kind(pc);   // TOTK 1.4.3: compose 0ac9a549 and post ac58fc18; BotW 1.9.0: compose f7ee6fe1
         if (kind) {
-            NSString *modified = kind == 1 ? totk_hdr_compose_source(full) : totk_hdr_post_source(full);
+            NSString *modified = hdr_twin_source(kind, full);
             NSError *err = nil; id<MTLLibrary> hl = modified ? totk_msl_library(modified, &err) : nil;
             id<MTLFunction> hf = lib_fn(hl, j[@"entry"]);
             if (hf) { o->hdr_fn = hf; fn_note_src(hf, modified); o->hdr_compose = kind;
@@ -9330,6 +9455,9 @@ static uint8_t treg_kind(const tex_t *t) { return tex_mirrored(t) ? (pkg_hashed(
    deferred-release queue (treg_clear_view_locked), so the replay may hold it unretained. As an id return each call was a
    retain + autorelease (an autorelease-pool entry) on the texture slow path. */
 #define tex_by_id(tid) ((__bridge id<MTLTexture>)tex_by_id_p(tid))
+#if defined(GAME_OOT) && TARGET_OS_OSX
+#include "oot_vr_reticle_tex.inc"   /* zeldaVR: the game's flat aim reticle hidden while the VR one stands in for it */
+#endif
 static void *tex_by_id_p(int tid) {   // 调用方持 g_rmu | Caller holds g_rmu
     g_up_tid = tid;   // the [uptime] line's ID (DM_NVN_UPTIME)
     { int pn = bound_tex_pool_n(); if (pn && tid >= pn) { if (!g_stat_tex_oob++) MLOG("池外贴图号 %d（绑定的池容量 %d）按空槽处理：读出 0", tid, pn); return NULL; } }
@@ -9436,6 +9564,9 @@ static void *tex_by_id_p(int tid) {   // 调用方持 g_rmu | Caller holds g_rmu
         v = stor_sampling_view(base,(MTLPixelFormat)pf,tt,NSMakeRange(l0,nl),NSMakeRange(s0,ns),vsw,pkg);
         if (!v) { RED_ONCE(11, "贴图视图建不出 id %d", tid); v = base; }
     }
+#if defined(GAME_OOT) && TARGET_OS_OSX
+    v = oot_reticle_view(tid, &rp->t, v);
+#endif
     rp->view = (void *)CFBridgingRetain(v); rp->view_rid = v.gpuResourceID._impl; rp->view_tt = (uint8_t)v.textureType; rp->view_pf = (uint32_t)v.pixelFormat; rp->view_usage = (uint32_t)v.usage; rp->view_parent = (__bridge void *)v.parentTexture; rp->view_ser = sg; rp->view_pkg = treg_kind(&rp->t); rp->view_dirty = rp->view_pkg == 2 || (rp->view_pkg == 1 && tex_check_once()) ? g_sub_serial : dg;
     treg_link_locked(tid);
     return rp->view;
@@ -9478,6 +9609,7 @@ static inline MTLTextureUsage treg_view_usage(int tid, __unsafe_unretained id<MT
 static uint64_t g_dsnap_ser;                 // serial of the depth attachment the current draw reads through the copy (0 = none)
 static void *g_dsnap_tex; static uint64_t g_dsnap_rid;   // the copy bound for this draw
 static uint64_t g_dsnap_copies;
+unsigned long long g_dsnap_ro_skips;   // read-only stencil-test draws whose full-depth copy was avoided
 static inline __attribute__((always_inline)) int dsnap_hit(int tid) {   // caller holds g_rmu
     return g_dsnap_ser && tid > 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].t.serial == g_dsnap_ser;
 }
@@ -11721,7 +11853,7 @@ static void *pso_get_p(NvProg *pr, MTLRenderPassDescriptor *unused) {
     /* Preserve the guest RGB-only destination alpha while rendering into its
      * host FP16 companion. Normalized factors also form the persistent PSO key,
      * so a cached RGBA blend pipeline cannot reintroduce the old UI tint. */
-    if(g_hdr_draw_native && !g_pso_lmap && k.cfmt[0]==MTLPixelFormatRGBA16Float && (k.blend_en&1)){
+    if(g_hdr_draw_native && g_hdr_draw_rgb_only && !g_pso_lmap && k.cfmt[0]==MTLPixelFormatRGBA16Float && (k.blend_en&1)){
         k.blend[0].src_rgb=hdr_shadow_rgb_factor(k.blend[0].src_rgb);
         k.blend[0].dst_rgb=hdr_shadow_rgb_factor(k.blend[0].dst_rgb);
     }
@@ -13404,6 +13536,7 @@ static void writer_boundary_seal(void) {
     uint64_t ticket=++g_writer_ticket;
     if(nogpu())g_writer_event.signaledValue=ticket;else [g_q4 signalEvent:g_writer_event value:ticket];
     for(int i=0;i<g_ngw;i++)if(g_gw[i].fence==g_fence+1&&!g_gw[i].ready_ticket)g_gw[i].ready_ticket=ticket;
+    rb_sealed(ticket);   // one-off readback ranges written by this chunk
     g_writer_seals++;
 }
 // useResource 在同一编码器内对同一（资源, 用法, 阶段）是幂等的：记下本渲染编码器已声明过的，重复的跳过（计算编码器每次派发新建，不去重）
@@ -13555,8 +13688,10 @@ long g_vr_collapse = -1;         // the collapse itself, off by default (user 20
 long g_vr_collapse_j_cm = -1;
 #if defined(GAME_OOT) && TARGET_OS_OSX   /* OOT also rewrites the fragment stage's material block for these draws (oot_vr_whole.inc) */
 #define VR_MATERIAL_STAGE(stage) ((stage) <= 1)
+#define OOT_VR_OWN_BLOCK(stage, reg) ((stage) == 0 && (reg) == 10 && g_oot_fx_live)   /* a magic arrow's effect camera, per draw (oot_vr_bow.inc) */
 #else
 #define VR_MATERIAL_STAGE(stage) ((stage) == 0)
+#define OOT_VR_OWN_BLOCK(stage, reg) 0
 #endif
 static int g_vr_collapse_draw;   // set per draw (vr_head_eye_note's caller), read by encode_args
 static float g_vr_head_m[12]; static int g_vr_head_m_have, g_vr_head_n;   // the head bone's matrix at the head mesh's last draw, its palette's size
@@ -14841,7 +14976,7 @@ static int encode_args(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_un
             if (g_eye_pass == 1 && g_eseg_n && u && u->addr) eseg_ubo(u->addr, u->size, nvn_stage, reg);   // stereo replay: does this segment use an eye matrix
             cbc_ent *ce = NULL; cbc_ctx cx; int ce_hit = 0;   // TOTK_CBUF_CACHE
             const uint64_t win = u ? (bl ? u->size : ubo_window(u->size, b->rd)) : 0;   // the bytes this shader reads (DM_NVN_CBDUMP saves the whole range)
-            if (cbc && u && u->addr && !g_usnap_skip && !g_usnap_keyskip && !g_usnap_keyskip3 && !(nvn_stage == 0 && reg == 0 && (ui_mat_on() || g_vr_ui_ray_draw)) && !(g_vr_collapse_draw && VR_MATERIAL_STAGE(nvn_stage) && reg == 2)) {
+            if (cbc && u && u->addr && !g_usnap_skip && !g_usnap_keyskip && !g_usnap_keyskip3 && !(nvn_stage == 0 && reg == 0 && (ui_mat_on() || g_vr_ui_ray_draw)) && !(g_vr_collapse_draw && VR_MATERIAL_STAGE(nvn_stage) && reg == 2) && !OOT_VR_OWN_BLOCK(nvn_stage, reg)) {
                 cbc_ctx_now(&cx); ce = &g_cbc[cbc_slot(u->addr, u->size)];
                 ce_hit = ce->addr == u->addr && ce->size == u->size && ce->win == win && !memcmp(&ce->cx, &cx, sizeof cx);
                 if (ce_hit) { g_cbc_hits++; if (cbc < 2) { slots[aid] = ce->gpu; watch_cb(sh ? sh->key : NULL, nvn_stage, reg, u->addr, u->size, ce->gpu, nil, "cache");
@@ -14859,7 +14994,7 @@ static int encode_args(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_un
             if ((race_on() || rdf_on()) && !ren && !usnap_find(u->addr, u->size ? u->size : 1)) gpu_read_input(u->addr, u->size, sh ? sh->key : NULL, 'u');
             if (watch_fs_prefix()) watch_cb(sh ? sh->key : NULL, nvn_stage, reg, u->addr, u->size, gpu, (__bridge id<MTLBuffer>)mb, ren ? "renamed" : usnap_find(u->addr, u->size ? u->size : 1) ? "snapshot" : "live");
 #if defined(GAME_OOT) && TARGET_OS_OSX
-            if (g_vr_collapse_draw == 3 && nvn_stage == 0 && reg == g_oot_palette_reg && (u->size == 13440 || u->size == 13488)) {   // zeldaVR: his arms on the controllers (oot_vr_body.inc)
+            if (g_vr_collapse_draw == 3 && nvn_stage == 0 && reg == g_oot_palette_reg && (u->size == 13440 || u->size == 13488 || oot_wear_palette_size(u->size))) {   // zeldaVR: his arms on the controllers (oot_vr_body.inc), a tunic or gauntlets with them (oot_vr_wear.inc)
                 static uint8_t oot_pal[13488]; pend_materialize(u->addr, oot_pal, (size_t)u->size, 0);
                 uint64_t pg = oot_body_palette(oot_pal, u->size); if (pg) gpu = pg; }
 #endif
@@ -14868,6 +15003,7 @@ static int encode_args(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_un
                 static uint8_t oot_prop[48 * 256]; pend_materialize(u->addr, oot_prop, (size_t)u->size, 0);
                 uint64_t pg = oot_prop_palette(u->addr, oot_prop, u->size); if (pg) gpu = pg; }
             if (g_vr_collapse_draw >= 3 && nvn_stage <= 1 && reg == 2) { const uint64_t pg = oot_whole_block(u); if (pg) gpu = pg; }   // zeldaVR: his arms and what he holds are not faded (oot_vr_whole.inc)
+            if (OOT_VR_OWN_BLOCK(nvn_stage, reg)) { const uint64_t pg = oot_arrow_fx_block(u); if (pg) gpu = pg; }   // zeldaVR: a magic arrow's effect on the VR arrow (oot_vr_bow.inc)
 #endif
             if (g_vr_collapse_draw && nvn_stage == 0 && reg == 2 && u->size <= 48 * 256) {   // zeldaVR: bones scaled to nothing, from the contents this draw reads (inline updates too)
                 static uint8_t pal[48 * 256]; pend_materialize(u->addr, pal, (size_t)u->size, 0);
@@ -15041,6 +15177,7 @@ static int encode_args(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_un
                 if (b->kind == NVN_RB_UBOP) ren = upd_shadow(u->addr, ubo_window(u->size, b->rd));
                 else if (upd_overlap_seq(u->addr, u->addr + (u->size ? u->size : 1))) { g_ren_late++; RED_ONCE(59, "存储缓冲 %#llx 在编码器打开后才发现与待写入的 uniform 更新重叠", (unsigned long long)u->addr); }
             }
+            if (b->kind == NVN_RB_SBUFP && b->rw && u && u->addr) rb_note(u->addr, u->size, nvn_stage == 5 ? 'W' : 'w', sh ? sh->key : NULL);   // TOTK_READBACK_LOG
             if (b->kind == NVN_RB_SBUFP && b->rw && u && u->addr) usnap_drop(u->addr, u->size ? u->size : 1);   // TOTK: the shader may write it: no stale uniform copy from here on
             uint64_t sgpu = !ren && b->kind == NVN_RB_SBUFP && !b->rw && u && u->addr && u->size && sbuf_snap_on() ? sbuf_snap_get(u) : 0;   // OOT: a small read-only storage buffer as of the encode: the GPU reads no live memory, so no read-fence mark either
             if (b->kind == NVN_RB_SBUFP && u && u->addr && !sgpu) gpu_read_input(u->addr, u->size, sh ? sh->key : NULL, b->rw ? 'w' : 's');   // OOT_RACE_CHECK / OOT_GPU_READ_FENCE (GPU writes do not fault and are not counted)
@@ -16225,6 +16362,20 @@ static int draw_att_reads(__unsafe_unretained NvProg *pr, uint64_t out[ATT_READS
     return n;
 }
 static int dsnap_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("TOTK_DEPTH_SNAP"); on = !(e && !strcmp(e, "0")); } return on; }
+/* The old test was (S.ds.dw || S.ds.st): stencil *test* enabled was treated as a depth/stencil write.
+   A draw whose six stencil ops are all KEEP (or whose write masks are both zero) writes neither
+   plane, so its own attachment is read-only and sampling it needs no snapshot -- the normal
+   att_unstored_read path stores the pass first. Check all six ops: fail/zfail/zpass for both faces. */
+static int dsnap_draw_writes(void) {
+    if (S.ds.dw) return 1;
+    if (!S.ds.st) return 0;
+    if (!atomic_load(&g_dsnap_skip_ro)) return 1;   /* diagnostic: original conservative behaviour */
+    if (!(S.st_wmask[0] | S.st_wmask[1])) return 0;
+    const int keep = NVN_STENCIL_OP_KEEP;
+    if (S.ds.fail_f == keep && S.ds.zfail_f == keep && S.ds.zpass_f == keep &&
+        S.ds.fail_b == keep && S.ds.zfail_b == keep && S.ds.zpass_b == keep) return 0;
+    return 1;
+}
 static void dsnap_clear(void) { if (g_dsnap_ser) { g_dsnap_ser = 0; args_dirty_all(); } }
 /* The draw about to be encoded writes depth / stencil and samples its pass's depth attachment d: end the pass, copy the
    attachment and let the draw's slots read the copy. Returns 0 when no copy can be made (the attachment is read directly). */
@@ -17714,7 +17865,13 @@ static void clear_quad_core(id<MTL4RenderCommandEncoder> en, const uint32_t cfmt
     enc_r_cull(en, MTLCullModeNone); enc_r_fill(en, MTLTriangleFillModeFill); enc_r_depth_bias(en, 0, 0, 0);
     enc_r_draw(en, MTLPrimitiveTypeTriangle, 0, 3);
 }
+/* OOT_MESH_PASS_SPLIT=2 (nvn_mesh_tasks.inc): an ordinary draw into the open pass -- draw_inner's, or a mid-pass clear's
+   triangle (clear_quad / clear_ds_quad, which draw through rp_begin, not draw_inner) -- ends a pass that holds mesh draws,
+   and marks the pass as holding an ordinary draw, so no clear stays in a pass with mesh draws (review of PR #2324). */
+static int mtk_split_on(void);
+static void mtk_pass_plain_draw(void) { if (mtk_split_on() == 2) { if (g_enc && g_mtk_pass_mesh) rp_end(); g_mtk_pass_plain = 1; } }
 static void clear_quad(const p_clear_color *c) {
+    mtk_pass_plain_draw();
 #if !defined(GAME_BOTW) && !defined(GAME_NS2)   /* TOTK: the colour snapshot (csnap) */
     csnap_clear();   // the clear changes the target: a later reader copies again
 #endif
@@ -17768,6 +17925,7 @@ static void clear_ds_core(id<MTL4RenderCommandEncoder> en, const uint32_t cfmt[8
     enc_r_draw(en, MTLPrimitiveTypeTriangle, 0, 3);
 }
 static void clear_ds_quad(const p_clear_ds *c) {
+    mtk_pass_plain_draw();
     gpu_path_on("TOTK_GPU_MIDCLEAR", "mid-pass / masked / scissored depth-stencil clear");
     if (g_enc && ((c->depth_mask && !g_pass.hd) || (c->stencil_mask && !g_pass.hs))) rp_end();
     id<MTL4RenderCommandEncoder> en = rp_begin(); if (!en) return;
@@ -19673,6 +19831,7 @@ static void oot_bar_note_draw(NvProg *pr) {
     if (g_oot_bar_mode) g_oot_bar_writes |= oot_bar_shader_writes(pr);
 }
 static void draw_inner(const p_draw *dw, const p_draw_idx *di) {
+    if (!g_mtk.on) mtk_pass_plain_draw();   // OOT_MESH_PASS_SPLIT=2: an ordinary draw after mesh draws starts a pass
     NSUInteger native_output_width=0,native_output_height=0;
     uint64_t native_output_source=0;
     if(g_host_rect_draw){g_host_rect_draw=0;g_pso_dirty=1;}
@@ -19869,8 +20028,14 @@ static void draw_inner(const p_draw *dw, const p_draw_idx *di) {
     // TOTK: the draw samples an attachment whose pixels are still only in tile memory: store them first (att_unstored_read).
     // Not in the second half of a fused pass: it reads the first half's pixels from tile memory by construction (fz_p2_draw).
     uint64_t att_rs[ATT_READS_MAX]; int att_n = att_store_on() ? draw_att_reads(pr, att_rs) : 0;
-    if (dsnap_on() && att_n && R.has_rt && R.rt.depth && (S.ds.dw || S.ds.st) && has_ser(att_rs, att_n, R.rt.depth->serial)) { if (!dsnap_prepare(R.rt.depth)) dsnap_clear(); }
-    else dsnap_clear();
+    int ds_reads_att = dsnap_on() && att_n && R.has_rt && R.rt.depth && has_ser(att_rs, att_n, R.rt.depth->serial);
+    if (ds_reads_att && dsnap_draw_writes()) { if (!dsnap_prepare(R.rt.depth)) dsnap_clear(); }
+    else {
+        if (ds_reads_att && atomic_load(&g_dsnap_skip_ro) && S.ds.st && !S.ds.dw &&
+            ++g_dsnap_ro_skips % 1000 == 0)
+            MLOG("[dsnap] avoided %llu full-depth copies for stencil-test-only draws", g_dsnap_ro_skips);
+        dsnap_clear();
+    }
 #if !defined(GAME_BOTW) && !defined(GAME_NS2)   /* TOTK: the colour snapshot (csnap) */
     csnap_draw(pr, att_rs, &att_n);   // a read of its own colour target off the fragment's pixel reads a copy
     int cs_tid = g_csnap_tid; uint64_t cs_ser = g_csnap_ser;   // the copy this draw reads (0: none)
@@ -20014,6 +20179,7 @@ frz_plain:;
         if (r2 && S.ubo[0][2].size == 64 * 48 && vr_player_head_mesh(pr->sh[0])) { g_body_tris_cur = body_tris_prepare(di, 64); g_vr_collapse_draw = g_body_tris_cur ? 3 : 2; }   // 3: its own triangles (body_tris_draw)
     }
 #if defined(GAME_OOT) && TARGET_OS_OSX
+    if (oot_song_fx_skip(pr->sh[0])) return;   // zeldaVR: a song's effects round the player's head, hidden on the VR page (oot_vr_song.inc)
     { const int body = oot_body_draw(di, pr->sh[0]); oot_body_trace_result(dw, di, body); if (body < 0) return; if (body == 1) g_vr_collapse_draw = 3; else if (body == 2) g_vr_collapse_draw = 4;
       if (g_vr_collapse_draw >= 3 && S.ds.dt && !S.ds.dw && g_pass.hd && oot_whole_faded()) { S.ds.dw = 1; cur_ds = dss_get(g_pass.hd, g_pass.hs); S.ds.dw = 0; g_dss_dirty = 1; } }   // zeldaVR: first person shows his arms (oot_vr_body.inc)
 #endif
@@ -20789,6 +20955,7 @@ static void copy_t2b(const p_copy_b2t *c) {
     upd_guard(c->src, c->src + img * nz);   // TOTK: renamed uniform updates before a GPU write to the range
     if (!mtl_addr(c->src, img * nz, &mb, &mo)) { RED_ONCE(31, "贴图→缓冲拷贝的目标不在内存池里"); return; }
     usnap_drop(c->src, img * nz);   // TOTK: a GPU write: no uniform copy of these bytes from here on
+    rb_note(c->src, img * nz, 't', NULL);   // TOTK_READBACK_LOG
     id<MTL4ComputeCommandEncoder> b = blit(); BOTW_T2B_NOTE(c, t, mb, mo, img * nz) BOTW_GPU_COPY_SUPERSEDES(mb, mo, img * nz)
     if (is3d)
         enc_b_copy_texture_buffer(b, t, 0, level, MTLOriginMake(c->r.xoffset, c->r.yoffset, c->r.zoffset), MTLSizeMake(c->r.width, c->r.height, nz), (__bridge id<MTLBuffer>)mb, mo, row, img);
@@ -21542,6 +21709,9 @@ static void mtl_exec_list(const uint8_t *p) {
     static uint64_t prompt_revision;
     uint64_t revision = TOTK_PROMPT_ICONS_ON ? totk_prompt_revision() : 0;
     if (revision != prompt_revision) { prompt_revision = revision; g_reg_gen++; }
+#if defined(GAME_OOT) && TARGET_OS_OSX
+    oot_reticle_frame();   /* zeldaVR: the game's flat reticle hidden or shown again (oot_vr_reticle_tex.inc) */
+#endif
     static int inited; if (!inited) { inited = 1; state_reset(); }
     if (!g_ret_n) dsp_note_game_barrier();   // a top-level command list: its first dispatch is ordered after earlier lists' work (nvn_dispatch_order.h)
     static int dump_all = -1; if (dump_all < 0) dump_all = getenv("DM_NVN_PASSDUMP_ALL") != NULL;
@@ -22245,6 +22415,7 @@ static void present_pipeline(MTLPixelFormat format, BOOL hdrSource) {
     if (!g_blit_pso || g_blit_fmt != format || g_blit_hdr_source!=hdrAvailable) {
         g_blit_hdr_source=hdrAvailable;g_blit_hdr_pso=nil;
         if(getenv("TOTK_HDR") || getenv("TOTK_HDR_CONTROL"))MLOG("[hdr] presentation: format %lu, HDR shader %s, supported %d",(unsigned long)format,hdrAvailable?"on":"off",totk_hdr_available());
+        MLOG("present: box downscale %s", present_box_on() ? "on" : "off (TOTK_PRESENT_BOX=0)");
         NSString *source=totk_hdr_present_source(format,hdrAvailable);
         NSError *e = nil;
         id<MTLLibrary> lib = mtl_counted_library(g_dev, source, hdrAvailable?totk_precise_opts():nil, &e);
@@ -22340,16 +22511,15 @@ static NSUInteger g_outup_size[4];            // in and out size of the last ups
 static id<MTLTexture> output_upscale(id<MTL4CommandBuffer> cb, id<MTLTexture> src, NSUInteger cx, NSUInteger cy, NSUInteger cw, NSUInteger ch, MTLViewport vp, int slot) {
     static NSUInteger sw, sh; static int same;
     if (slot >= 0 && slot < 3) g_outup_timed[slot] = 0;
-    int fixed_5k = metalfx_5k_output();
-    if (!fixed_5k && (!mfxup_enabled() || !mfxup_output_enabled())) { g_outup_skip[0]++; return nil; }
+    uint32_t target = mfx_target();
+    if (!target && (!mfxup_enabled() || !mfxup_output_enabled())) { g_outup_skip[0]++; return nil; }
     NSUInteger ow = (NSUInteger)vp.width, oh = (NSUInteger)vp.height;
-    if (fixed_5k && ow && oh) {
-        // Fit within 5K even when the viewport is smaller. If fitting would shrink one axis,
-        // upscale to the full 5K texture and let the existing presentation pass fit it.
-        double scale = fmin(5120.0 / ow, 2880.0 / oh);
-        ow = (NSUInteger)llround(ow * scale);
-        oh = (NSUInteger)llround(oh * scale);
-        if (ow < cw + 16 || oh < ch + 9) { ow = 5120; oh = 2880; }
+    if (target && ow && oh) {
+        // Fit within the target even when the viewport is smaller. If fitting would shrink one axis,
+        // upscale to the full target texture and let the existing presentation pass fit it.
+        unsigned tw, th, fw, fh; mfx_target_unpack(target, &tw, &th);
+        mfx_target_fit(tw, th, (unsigned)ow, (unsigned)oh, (unsigned)cw, (unsigned)ch, &fw, &fh);
+        ow = fw; oh = fh;
     }
     if (cx || cy || ow < cw + 16 || oh < ch + 9) { g_outup_skip[1]++; return nil; }
     if (ow != sw || oh != sh) { sw = ow; sh = oh; same = 0; }
@@ -22448,7 +22618,7 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp]; es_reset();
     [en setViewport:vp];
-    [en setRenderPipelineState:g_blit_hdr_pso && (src.pixelFormat==MTLPixelFormatRGBA16Float || dst.pixelFormat==MTLPixelFormatRGBA16Float) ? g_blit_hdr_pso : g_blit_pso];   // an FP16 picture or drawable: the HDR copy
+    [en setRenderPipelineState:g_blit_hdr_pso && src.pixelFormat==MTLPixelFormatRGBA16Float ? g_blit_hdr_pso : g_blit_pso];   // an FP16 picture: the HDR copy; an SDR one into an FP16 drawable is decoded by fs (#2419: fshdr takes linear input and washed it out)
     [en setFragmentTexture:present_raw_src(src) atIndex:0];
     [en setFragmentSamplerState:g_blit_samp atIndex:0];
     float uv[12] = {(float)cx / src.width, (float)cy / src.height, (float)cw / src.width, (float)ch / src.height,
@@ -22516,7 +22686,7 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
 #endif
     [args setAddress:g_present_uv[uv_i].gpuAddress atIndex:0];
     [en setArgumentTable:args atStages:MTLRenderStageFragment];
-    [en setViewport:vp]; [en setRenderPipelineState:g_blit_hdr_pso && (pic.pixelFormat==MTLPixelFormatRGBA16Float || dst.pixelFormat==MTLPixelFormatRGBA16Float) ? g_blit_hdr_pso : g_blit_pso];   // as present_encode
+    [en setViewport:vp]; [en setRenderPipelineState:g_blit_hdr_pso && pic.pixelFormat==MTLPixelFormatRGBA16Float ? g_blit_hdr_pso : g_blit_pso];   // as present_encode
     [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     MTLViewport ovp; float fuv[8];
     [en setRenderPipelineState:g_blit_pso];
@@ -22942,8 +23112,15 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
     if (!layer) return 0;
 #if TARGET_OS_OSX
     if(totk_hdr_available() && front_hdr_present_mode){
-        MTLPixelFormat want=hdrFrame?MTLPixelFormatRGBA16Float:MTLPixelFormatBGRA8Unorm;
-        if(layer.pixelFormat!=want){mtl_finish_gpu();front_hdr_present_mode(hdrFrame);}
+        /* The layer follows the HDR setting, not each frame: a frame with no HDR picture (the game paused behind the ability
+           wheel or a quick selector does not compose one) is drawn into the HDR layer as SDR (present_encode's fs decodes it).
+           Switching the layer to SDR and back for those frames made macOS composite the window again each time: the screen
+           flashed while L or the D-pad was held (#2419). */
+        const BOOL hdrLayer=totk_hdr_active() && !atomic_load(&g_hdr_shader_failed);
+        MTLPixelFormat want=hdrLayer?MTLPixelFormatRGBA16Float:MTLPixelFormatBGRA8Unorm;
+        if(layer.pixelFormat!=want){mtl_finish_gpu();front_hdr_present_mode(hdrLayer);}
+        /* the peak the HDR copy clamps to (present_encode's uv[8]): the frontend tags the canvas with no less (macOS 26) */
+        if(hdrFrame && front_hdr_present_headroom)front_hdr_present_headroom(fminf(front_hdr_headroom?front_hdr_headroom():1,t_hdr_present_peak));
         /* The display link may hand a drawable of the format before the switch. It is drawn into as it is (present_pipeline
            and present_encode go by the drawable's format), never dropped: dropping every such tick stopped the picture for
            7 s at the switch on and 30 s at the switch off (2,800 ticks; 2026-11-03, after PR #1129), since a drawable not
@@ -23557,7 +23734,7 @@ void mtl_sr_picture(totk_sr_gfx *s, uint64_t *upscaled_at, uint64_t *antialiased
     s->out_w = (int)atomic_load(&g_out_w); s->out_h = (int)atomic_load(&g_out_h);
     float a = runtime_aspect_now ? runtime_aspect_now() : 0;
     s->aspect_milli = a > 0 && fabsf(a - 16.0f / 9.0f) > 0.01f ? (int)lroundf(a * 1000) : 0;
-    s->upscale = metalfx_5k_output() ? 2 : mfxup_enabled() ? 1 + mfxup_output_enabled() : 0;
+    s->upscale = mfx_target() ? 2 : mfxup_enabled() ? 1 + mfxup_output_enabled() : 0;
     s->taa = taa_enabled(); s->fi_mode = mfx_enabled(); s->temporal = tup_enabled();
     s->present_path = __atomic_load_n(&g_rescue_mode, __ATOMIC_RELAXED) ? 2 : !__atomic_load_n(&g_dm_present_link, __ATOMIC_RELAXED);
     *upscaled_at = atomic_load(&g_mfxup_last); *antialiased_at = atomic_load(&g_taa_last);
