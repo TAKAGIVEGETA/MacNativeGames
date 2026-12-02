@@ -22,6 +22,9 @@ NAMED_BUT_NOT_RUN = {
     'update_runtime.py': 'games/ss/scripts: the update of a Skyward Sword HD app, which the Launcher no longer lists',
     'tools/builder_jobs/repo.py': 'NOT_IN_LAUNCHER names the folders of the games the Launcher does not build',
     'tools/launcher_source.py': 'the list itself',
+    # Unicorn Overlord (in the Launcher since 2026-12-01): 'aoc/' there is its add-ons' folder in the work folder
+    # (extracted/<version>/aoc/<n>/romfs.bin, scripts/prepare_runtime.py addons_config), not games/aoc
+    'games/unicorn/tests/test_addons.py': "aoc/<n>: the game's add-on folder in the work folder, not games/aoc",
 }
 
 
@@ -52,7 +55,7 @@ class LauncherSource(unittest.TestCase):
             self.assertFalse(re.match(r'(tests|windows_games)/', name), name)
             self.assertFalse(re.match(r'games/[^/]+/(ios|prebuilt/ios-arm64)/', name), name)
             self.assertNotIn(name.split('/')[1] if name.startswith('games/') else None, self.left_out, name)
-        self.assertIn('wonder', self.left_out)
+        self.assertIn('mk8d', self.left_out)   # Wonder was the example until it became a Launcher game (2026-12-01)
         self.assertNotIn('totk', self.left_out)
 
     def test_oot_shader_packaging_from_carried_source(self):

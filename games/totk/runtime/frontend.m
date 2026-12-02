@@ -78,8 +78,8 @@ static void front_hdr_parameters_load(void){
 }
 
 float front_hdr_headroom(void){return atomic_load_explicit(&hdrHeadroom,memory_order_relaxed);}
-/* hdrEnabled, the switch every reader takes (totk_hdr_active: the renderer latches it once a frame, frame interpolation
-   stays off while it is on), follows the choice on the window's screen. Main thread, from front_hdr_update: the start,
+/* hdrEnabled, the switch every reader takes (totk_hdr_active: the renderer latches it once a frame; frame interpolation
+   then makes HDR frames), follows the choice on the window's screen. Main thread, from front_hdr_update: the start,
    the window changing screen or backing, the 0.5 s timer (a screen's HDR turned on or off in System Settings) and the
    settings row. Tests pass a potential. */
 static void front_hdr_auto(double potential,const char *screen){
@@ -246,6 +246,7 @@ extern void totk_sr_picture(int key,int visible) __attribute__((weak_import));
 extern void totk_sr_window(int key,int visible) __attribute__((weak_import));
 extern void totk_sr_view(int w,int h,int display_hz,int fullscreen) __attribute__((weak_import));
 extern void totk_sr_closing(void) __attribute__((weak_import));
+extern void mtl_pipeline_archive_quit(void) __attribute__((weak_import));   /* nvn_mtl.m (absent in builds without the graphics layer) */
 extern void totk_sr_settings(int open) __attribute__((weak_import));
 int runtime_front_window_visible(void);   /* below: 1 seen, 0 covered, -1 not known yet */
 void *front_metal_layer(void){return (__bridge void *)metalLayer;}
@@ -435,6 +436,19 @@ static void front_mouse_update(void){   /* main thread; also runtime/gamepad.m's
  fprintf(stderr,"[totk] mouse %s\n",want?"held by the window (the settings panel, key 1, or Command-Tab lets it go)":"let go");
 }
 #include "hud_box.h"   /* shared/runtime/hud_box.h: the corner box and the FPS graph */
+#include "fullscreen_start.h"   /* shared/runtime/fullscreen_start.h: --fullscreen, MNG_FULLSCREEN, fullscreen.txt (#2357) */
+/* Once the window is on screen: full screen when the launch argument, MNG_FULLSCREEN or fullscreen.txt asks for it, as
+   the menu's Ctrl-Cmd-F (a Steam shortcut can pass --fullscreen but no environment, #2357). */
+static void front_start_fullscreen(void){
+ NSArray<NSString *> *args=NSProcessInfo.processInfo.arguments;
+ const char *argv[64];int argc=0;for(NSString *a in args){if(argc==64)break;argv[argc++]=a.UTF8String;}
+ char word[16];const char *file=runtime_setting_word("fullscreen.txt",word,sizeof word)?word:NULL;
+ const char *from="";int want=mng_fullscreen_requested(argc,argv,getenv("MNG_FULLSCREEN"),file,&from);
+ if(want<0)return;
+ fprintf(stderr,"[totk] start: %s (%s)\n",want?"full screen":"window",from);
+ if(want&&!(window.styleMask&NSWindowStyleMaskFullScreen))
+  dispatch_async(dispatch_get_main_queue(),^{if(!(window.styleMask&NSWindowStyleMaskFullScreen))[window toggleFullScreen:nil];});
+}
 /* zeldaVR: the headset's picture on the Mac window (user 2026-10-29: "屏幕 显示 类似vr 那种 两个屏幕"): both eyes side by side,
    the newest image the VR thread handed to the streamer (gfx/nvn/totk_vr.m vr_mirror_copy, an IOSurface, +1), as this
    view's layer contents over the game's picture, 60 times a second; hidden while there is none (VR off, not connected,
@@ -645,6 +659,7 @@ void runtime_front_resize_aspect(double ratio){
  [(TOTKInputView *)window.contentView setCursorAutoHideEnabled:NO];
  if(mouseHeld){mouseHeld=NO;CGAssociateMouseAndMouseCursorPosition(true);[NSCursor unhide];}
  runtime_triggers_release();   /* _exit skips atexit; a save can also keep the game running a while without its window */
+ if(mtl_pipeline_archive_quit)mtl_pipeline_archive_quit();   /* the device list's queued rows (nvn_mtl.m pso_user_queue): _exit skips their atexit drain */
  if(!runtime_fs_save_busy()){fprintf(stderr,"[totk] window closed; graceful guest shutdown pending\n");runtime_cloud_save_quit();_exit(0);}
  fprintf(stderr,"[totk] window closed while the game is saving: quitting when the save is done\n");
  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
@@ -861,6 +876,7 @@ void runtime_front_run(void(*callback)(void)){
   if(window.level==NSFloatingWindowLevel){NSRect f=window.frame;[window setFrameOrigin:NSMakePoint(NSMaxX(vis)-f.size.width,NSMaxY(vis)-f.size.height)];}   /* TOTK_WINDOW_FLOAT: top-right corner */
   front_sync_drawable();
   if(assume_focus()){[window orderFrontRegardless];}else{[window makeKeyAndOrderFront:nil];[NSApp activateIgnoringOtherApps:YES];}   /* in front of other apps' windows, keyboard left alone */
+  front_start_fullscreen();   /* --fullscreen / MNG_FULLSCREEN / fullscreen.txt (#2357) */
   totk_board_start();   /* the leaderboard's rounds (board_upload.h): nothing is sent unless the player turned 我要上榜 on */
 #ifdef GAME_INBOX_ID   /* game_version.h names Breath of the Wild, Bananza and Pokopia; Tears of the Kingdom otherwise */
   mng_active_start(@GAME_INBOX_ID, mng_active_version());

@@ -4541,6 +4541,7 @@ void dm_gfx_set_flag(const char *name, int v) {
     if (!strcmp(name, "wb_staged_nowait")) { extern void botw_wb_set_staged_skip(int on); botw_wb_set_staged_skip(v); return; }
 #endif
     if (!strcmp(name, "uncapped_interval")) { extern void nvn_set_uncapped_interval(int on); nvn_set_uncapped_interval(v); return; }
+    if (!strcmp(name, "taa_dump")) { taa_dump_arm(v); return; }   // TOTK_TAA_DUMP: the next v anti-aliased frames (1: three)
     if (!strcmp(name, "taa_fast")) { taa_set_fast(v < 0 ? !taa_fast_enabled() : v); MLOG("[flag] taa_fast = %d", taa_fast_enabled()); return; }   // edge smoothing's resolve, for in-session A/B
     if (!strcmp(name, "occl_visible")) { atomic_store(&g_occl_vis, v); MLOG("[flag] occl_visible = %d", v); return; }
     if (!strcmp(name, "drvfill")) { atomic_store(&g_drvfill_on, v != 0); MLOG("[flag] drvfill = %d", v != 0); return; }
@@ -7403,12 +7404,23 @@ static void uw_ui_squeeze(const char *vs, const p_draw *dw, const p_draw_idx *di
     totk_ui_squeeze(uw_ratio(), ux, uy);
 }
 /* TOTK_MFX: the scene is complete: end the pass (the draw that follows opens it again, loading the canvas, with the UI
-   attachment) and copy the canvas into this frame's scene texture. */
+   attachment) and copy the canvas into this frame's scene texture. With HDR on, the canvas's FP16 companion is the
+   picture (hdr_capture shows it), so that is copied and MetalFX makes an HDR frame; a frame whose canvas has none (the
+   compose did not run) is not interpolated, rather than one made from the SDR canvas next to HDR frames. */
 static void mfx_snapshot_scene(void) {
     if (g_enc) rp_end();
     id<MTLTexture> c = tex_mtl(R.rt.color[0]);
     if (!c || c.textureType != MTLTextureType2D || c.mipmapLevelCount < 1) { g_mfx.scene_done = 1; return; }
-    id<MTLTexture> sc = mfx_scene_target(g_dev, c.width, c.height, c.pixelFormat);
+    int hdr = atomic_load(&g_hdr_frame_enabled);
+    if (hdr) {
+        id<MTLTexture> h = hdr_shadow_find(c);
+        if (!h || h.pixelFormat != MTLPixelFormatRGBA16Float || h.width != c.width || h.height != c.height) {
+            static int n; if (n++ < 3) MLOG("[mfx] HDR frame %llu: the canvas has no FP16 companion, not interpolated", (unsigned long long)atomic_load(&g_cur_frame));
+            g_mfx.scene_done = 1; return;
+        }
+        c = h;
+    }
+    id<MTLTexture> sc = mfx_scene_target(g_dev, c.width, c.height, c.pixelFormat, hdr);
     static int rs_added; if (!rs_added) { [g_q4 addResidencySet:mfx_residency()]; rs_added = 1; }
     id<MTL4ComputeCommandEncoder> b = blit();
     enc_b_copy_texture(b, c, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(c.width, c.height, 1), sc, 0, 0, MTLOriginMake(0, 0, 0));
@@ -7662,6 +7674,7 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex(int clear_only) {
         if (c0 && dt && nc >= 3) { size_t k = strlen(g_fl_passes); if (k < sizeof g_fl_passes - 24) snprintf(g_fl_passes + k, sizeof g_fl_passes - k, " %d:%lux%lu/%d", g_fl_npass, (unsigned long)c0.width, (unsigned long)c0.height, nc); g_fl_npass++; }
     }
     if (taa_pass(pd) == 2) g_mfx.want_cam = 1;   // TOTK_TAA: the G-buffer pass found; its first draw gives the camera
+    { id<MTLTexture> lit = taa_lit_pass(pd), sc = lit ? pd.colorAttachments[0].texture : nil; if (lit && sc) { id<MTL4ComputeCommandEncoder> b = blit(); enc_b_copy_texture(b, sc, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(sc.width, sc.height, 1), lit, 0, 0, MTLOriginMake(0, 0, 0)); blit_close(); } }   // TOTK_TAA: the scene before the passes that blend into it (transparents into the mask)
     if (mfx_enabled()) mfx_pass_setup(pd);   // TOTK: MetalFX scene / UI attachments, G-buffer depth
     else if (!g_vr_cam_taken && vr_wants_camera() && g_vr_camtake) {   // VR head look: this frame's camera, from the G-buffer pass's first draw (as MetalFX finds it)
 #ifdef GAME_OOT
@@ -8050,9 +8063,13 @@ static int warm_resident_mode(void) {   // nvn_warm_resident.h: everything on th
     if (v < 0) {
 #if TARGET_OS_IPHONE
         const int fallback = WARM_RESIDENT_TITLE_LOCAL;
-#elif defined(GAME_OOT)
+#elif defined(GAME_OOT) || defined(GAME_BOTW190)
         /* user 2026-11-16: "launcher 里 增加一个 CheckBox 叫 开启省内存模式 我可以随时打开和关闭"; default on since the night
-           ("目标 12g": every list kept is 12.4-13.1 GB on the user's route, the saver 10.5-11.6; nvn_warm_resident.h) */
+           ("目标 12g": every list kept is 12.4-13.1 GB on the user's route, the saver 10.5-11.6; nvn_warm_resident.h).
+           Breath of the Wild 1.9.0 on the Mac, a recorded Kakariko route at 3840x2160, two runs each: footprint about 600 MB
+           lower and peak RSS about 1.3 GB lower, frame times and the long frames around the world entry the same; the
+           first start without a played list had about 370 ms more of long frames at the entry. Other regions not measured;
+           1.6.0 (not measured) keeps every list. */
         char word[32] = "";
         int saver = runtime_setting_word && runtime_setting_word(WARM_SAVER_FILE, word, sizeof word) ? warm_saver_word(word) : WARM_SAVER_DEFAULT;
         if (saver < 0) { MLOG("【红】%s 写的是“%s”：只认 on / off，按默认（%s）", WARM_SAVER_FILE, word, WARM_SAVER_DEFAULT ? "开" : "关"); saver = WARM_SAVER_DEFAULT; }
@@ -11705,43 +11722,90 @@ static int pso_pend_state(const pso_key *k) {   // -1 not predicted, 0 compiling
    Its B row (brec, border recipes) and T row (trec, tile reads) go in when the lists lack that row, also when they have
    the plain R row: they were written only with a new R row, so the tile-reading variants of listed pipelines never
    reached the list and every new install built them in play (58 of the 58 a 5-minute route built in the world, 2026-10-26). */
-static void pso_contribute(const pso_skey *sk, NSString *brec, NSString *trec) {
-    static int on = -1; static dispatch_queue_t q; static NSMutableSet<NSNumber *> *shipped;   // seen_key of the lists' R / B / T rows and those written
+/* The contribution queue (nil when contributing is off) and, on it, the rows the app's lists hold or this run wrote
+   (seen_key of their list form, totk_contrib_list_row: R / B / T / M / C), read once. */
+static dispatch_queue_t pso_contrib_queue(void) {
+    static int on = -1; static dispatch_queue_t q;
     if (on < 0) { on = totk_rt_contrib_on(); if (on) q = dispatch_queue_create("totk.pso-contrib", DISPATCH_QUEUE_SERIAL); }
-    if (!on) return;
+    return on ? q : nil;
+}
+static NSMutableSet<NSNumber *> *g_pso_shipped;
+static void pso_contrib_send(NSString *dir, NSString *const *rows, NSString *const *locals, int n) {   // on pso_contrib_queue
+    if (!g_pso_shipped) {
+        NSMutableSet *have = [NSMutableSet set];
+        for (NSString *name in @[@"pso_title.tsv", @"pso_manifest.tsv", @"pso_list.tsv"]) @autoreleasepool {   // pso_list: iOS's copy of the shared list's pipelines
+            NSString *text = dir ? [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:name] encoding:NSUTF8StringEncoding error:nil] : nil;
+            for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+                NSString *row = totk_contrib_list_row(line);   // as totk_contrib_prune reads the lists
+                if (row) [have addObject:seen_key_str(row)];
+            }
+        }
+        g_pso_shipped = have;
+    }
+    for (int i = 0; i < n; i++) {
+        if (!rows[i] || [g_pso_shipped containsObject:seen_key_str(rows[i])] || (locals[i] && [g_pso_shipped containsObject:seen_key_str(locals[i])])) continue;
+        [g_pso_shipped addObject:seen_key_str(rows[i])];
+        totk_rt_contrib_line(rows[i]);
+    }
+}
+/* A variant as another player's build names it (totk_rt_portable_variant); the name itself when it has no other. */
+static NSString *pso_portable_name(NSString *name) {
+    NSString *portable = name.length ? totk_rt_portable_variant(name) : name;
+    return portable.length ? portable : name;
+}
+/* A pipeline key with its two shaders named so (shader_list.py rename names the exported lists as this build does). */
+static void pso_skey_portable(pso_skey *key) {
+    for (int st = 0; st < 2; st++) {
+        char *field = st ? key->fs : key->vs;
+        NSString *name = [[NSString alloc] initWithBytes:field length:strnlen(field, sizeof key->vs) encoding:NSASCIIStringEncoding];
+        NSString *portable = pso_portable_name(name);
+        if (portable && ![portable isEqualToString:name] && portable.length < sizeof key->vs) {
+            memset(field, 0, sizeof key->vs); memcpy(field, portable.UTF8String, portable.length);
+        }
+    }
+}
+static void pso_contribute(const pso_skey *sk, NSString *brec, NSString *trec) {
+    dispatch_queue_t q = pso_contrib_queue();
+    if (!q) return;
     pso_skey copy = *sk; NSString *dir = g_shmap_path.stringByDeletingLastPathComponent;
     dispatch_async(q, ^{
-        if (!shipped) {
-            NSMutableSet *rows = [NSMutableSet set];
-            for (NSString *name in @[@"pso_title.tsv", @"pso_manifest.tsv", @"pso_list.tsv"]) @autoreleasepool {   // pso_list: iOS's copy of the shared list's pipelines
-                NSString *text = dir ? [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:name] encoding:NSUTF8StringEncoding error:nil] : nil;
-                for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
-                    NSString *row = totk_contrib_list_row(line);   // as totk_contrib_prune reads the lists
-                    if (row) [rows addObject:seen_key_str(row)];
-                }
-            }
-            shipped = rows;
-        }
         pso_skey key = copy;
         char local[sizeof key * 2 + 1]; pso_skey_hex(&key, local);   // as this build names its shaders: the exported lists are renamed so (shader_list.py rename)
-        for (int st = 0; st < 2; st++) {
-            char *field = st ? key.fs : key.vs;
-            NSString *name = [[NSString alloc] initWithBytes:field length:strnlen(field, sizeof key.vs) encoding:NSASCIIStringEncoding];
-            NSString *portable = name.length ? totk_rt_portable_variant(name) : name;
-            if (portable && ![portable isEqualToString:name] && portable.length < sizeof key.vs) {
-                memset(field, 0, sizeof key.vs); memcpy(field, portable.UTF8String, portable.length);
-            }
-        }
+        pso_skey_portable(&key);
         char hexs[sizeof key * 2 + 1]; pso_skey_hex(&key, hexs);
         NSString *rows[3] = {[NSString stringWithFormat:@"R\t%s", hexs], brec ? [NSString stringWithFormat:@"B\t%s\t%@", hexs, brec] : nil,
                              trec ? [NSString stringWithFormat:@"T\t%s\t%@", hexs, trec] : nil};
         NSString *locals[3] = {[NSString stringWithFormat:@"R\t%s", local], brec ? [NSString stringWithFormat:@"B\t%s\t%@", local, brec] : nil,
                                trec ? [NSString stringWithFormat:@"T\t%s\t%@", local, trec] : nil};
-        for (int i = 0; i < 3; i++) {
-            if (!rows[i] || [shipped containsObject:seen_key_str(rows[i])] || [shipped containsObject:seen_key_str(locals[i])]) continue;
-            [shipped addObject:seen_key_str(rows[i])];
-            totk_rt_contrib_line(rows[i]);
-        }
+        pso_contrib_send(dir, rows, locals, 3);
+    });
+}
+/* A mesh pipeline a draw built (mtk_pso: its M row, the task shader's variant or "-") and a compute pipeline a dispatch
+   built (its C row, the compute shader's variant) into the contribution file when the lists lack them, as the R rows go
+   (user 2026-11-30: "我的游玩 发现新着色器和管线没有 收集起来"): neither was ever contributed, so 97 of the 100 mesh
+   pipelines one Mac had drawn, and all 198 compute pipelines one session built, were in no list; the 3 mesh pipelines
+   that session compiled at their draws took 383, 265 and 69 ms each, again for every player. */
+static void pso_contribute_mesh(const char *task, const pso_skey *sk) {
+    dispatch_queue_t q = pso_contrib_queue();
+    if (!q) return;
+    pso_skey copy = *sk; NSString *dir = g_shmap_path.stringByDeletingLastPathComponent, *t = task && *task ? @(task) : @"-";
+    dispatch_async(q, ^{
+        pso_skey key = copy;
+        char local[sizeof key * 2 + 1]; pso_skey_hex(&key, local);
+        pso_skey_portable(&key);
+        char hexs[sizeof key * 2 + 1]; pso_skey_hex(&key, hexs);
+        NSString *pt = [t isEqualToString:@"-"] ? t : pso_portable_name(t);
+        NSString *rows[1] = {[NSString stringWithFormat:@"M\t%@\t%s", pt, hexs]}, *locals[1] = {[NSString stringWithFormat:@"M\t%@\t%s", t, local]};
+        pso_contrib_send(dir, rows, locals, 1);
+    });
+}
+static void pso_contribute_compute(const char *variant) {
+    dispatch_queue_t q = pso_contrib_queue();
+    if (!q || !variant || !*variant) return;
+    NSString *dir = g_shmap_path.stringByDeletingLastPathComponent, *v = @(variant);
+    dispatch_async(q, ^{
+        NSString *rows[1] = {[@"C\t" stringByAppendingString:pso_portable_name(v)]}, *locals[1] = {[@"C\t" stringByAppendingString:v]};
+        pso_contrib_send(dir, rows, locals, 1);
     });
 }
 /* Diagnostic TOTK_PSO_TRACE=<file> (off unless set; 2026-11-16, the 47 pipelines a TOTK_WARM_SHARED=0 run of Ocarina of
@@ -12122,7 +12186,9 @@ static int prog_timing_on(void) { static int on = -1; if (on < 0) on = getenv("T
 static void prog_timing(const char *what, const prog_t *p, unsigned i, int st, const char *key) {
     MLOG("[progt] %s %.1f %p %llu %d %.64s", what, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6, (const void *)p, (unsigned long long)p->serial, st, key);
 }
+static void mtk_ahead_note(const prog_t *p);   // nvn_mesh_ahead.inc: a mesh program's pipelines built before its first draw
 void mtl_prog_prefetch(const prog_t *p) {
+    mtk_ahead_note(p);
 #ifdef GAME_NS2
     const int note = 1;   // the shaders a Switch 2 game sets go to the shared list (totk_rt_note_set)
 #else
@@ -12725,8 +12791,9 @@ static void offline_depth_mode(const char *depth) {
    TOTK_PIPELINE_ARCHIVE_HOST=1, run from the app's own build folder, makes them from the libraries the Mac game loads
    itself (shader-libs, shader_lib_prebuilt) in files of the Mac's size; they are this Mac's GPU code already, so they go
    into the app as they are. The JSON names the GPU architecture the files are for. */
-/* The window closes (frontend.m, before _exit): what the Metal 4 archive captured and has not written yet (the timer
-   writes 10 s after the last capture) is written now, waiting up to 10 s. Nothing to do for other games. */
+/* The window closes (frontend.m, before _exit, which skips atexit): the device list's queued rows are written, in every
+   game; and in Ocarina of Time what the Metal 4 archive captured and has not written yet (the timer writes 10 s after the
+   last capture) is written now, waiting up to 10 s. */
 void mtl_pipeline_archive_quit(void) {
     dispatch_sync(pso_user_queue(), ^{});   // the device list's last rows (pso_user_record)
 #ifdef PSO4_BUILT
@@ -19316,6 +19383,9 @@ static void scene_size_note(__unsafe_unretained NvShader *fs) {   // the compose
 #include "botw_finish.h"   // the same rows on Breath of the Wild 1.9.0, around its FXAA / upscale draw
 #endif
 #include "totk_hdr_render.h"
+/* MetalFX frame interpolation with HDR on: per output slot, the HDR present's UI white and peak of the game frame it was
+   made with (mfx_present_frame_body), as hdr_capture keeps them for the game's own frame. */
+static float g_mfx_hdr_white[3] = {1, 1, 1}, g_mfx_hdr_peak[3] = {1, 1, 1};   // per output slot: the HDR present's UI white and peak of the frame it was made with
 /* The compose draws whose smaller scene MetalFX upscales in mfxup_draw. Breath of the Wild on the Mac keeps what it had
    (none: its compose writes the scene's own size there, and this path was Tears of the Kingdom's alone before
    2026-11-17); on iOS its handheld compose is the upscale (1ae9bba7). */
@@ -19767,6 +19837,7 @@ static void vis_count_begin(id<MTL4RenderCommandEncoder> en) {
 #include "nvn_mesh_indirect.inc"
 #include "nvn_mesh_batch.inc"
 #include "nvn_mesh_tasks.inc"
+#include "nvn_mesh_ahead.inc"
 /* Pending clears across a SetRenderTargets to the same targets (2026-11-08). The game clears its targets, sets the same
    targets again and draws; the replay used to land the clears in a clear-only render pass at that SetRenderTargets and
    the draws' pass then loaded the attachments again: on the M4 a store + load of the 1536x864 colour + depth
@@ -20091,6 +20162,7 @@ frz_plain:;
        defer_replay draws whole replayed draws, which may end the pass: en_keep holds the encoder over it as before. */
     // OOT: the mesh batches for the pass about to open are made in rp_begin_ex (every opening path), not only here.
     __unsafe_unretained id<MTLRenderCommandEncoder> en = g_enc ? g_enc : rp_begin_ex(mode);
+    if (taa_lit_watching() && (S.color.blend_en & 1)) taa_lit_blend();   // TOTK_TAA: the first scene pass whose draws blend into the scene
     NS_VALID_UNTIL_END_OF_SCOPE id en_keep = nil;
     g_fd_dw = NULL; g_fd_di = NULL;
     if (!en) { g_draw_skip[8]++; return; }
@@ -20826,7 +20898,7 @@ static void dispatch(const p_dispatch *dp) {
         if (!ps) { MLOG("【红】建计算管线失败：%s", e.localizedDescription.UTF8String); return; }
         if (survey_shader_log()) MLOG("[survey-shader] frame %llu compute pipeline %s in %.2f ms", (unsigned long long)atomic_load(&g_cur_frame), cs->key, (bp_now() - bt) / 1e6);
         pso_record("C\t%s\n", cs->key);
-        if (cs->key[0]) pso_user_record("C\t%s\n", cs->key);
+        if (cs->key[0]) { pso_user_record("C\t%s\n", cs->key); pso_contribute_compute(cs->key); }
         hm_put_id(&g_cps, &k, ps);
     }
     { extern void vr_palscan_cs(const char *); vr_palscan_cs(cs->key); }   // diagnostic "flag vr_palscan": dispatches too
@@ -22949,6 +23021,7 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
     id<MTLTexture> src = interp >= 0 ? mfx_output(interp) : ring >= 0 ? g_pring[ring] : tex_mtl(t);
     BOOL hdrFrame=NO;t_hdr_present_white=1;t_hdr_present_peak=1;
     if(interp<0){id<MTLTexture> linear=hdr_swap_texture(t->serial,frame,&t_hdr_present_white,&t_hdr_present_peak);if(linear){src=linear;hdrFrame=YES;}}
+    else if(hdr_on() && src && src.pixelFormat==MTLPixelFormatRGBA16Float && interp<3){hdrFrame=YES;t_hdr_present_white=g_mfx_hdr_white[interp];t_hdr_present_peak=g_mfx_hdr_peak[interp];}   /* MetalFX's HDR frame (mfx_snapshot_scene), shown as the game's */
     int ring_crop[4];   // a slot that is the picture alone is read from its origin; any other source keeps the game's crop
     if (ring >= 0 && src == g_pring[ring]) crop = nvn_ring_present_crop(g_pring_pic[ring], src.width, src.height, crop, ring_crop);
     if (!src) { RED_ONCE(8, "出图贴图建不出 MTLTexture"); return 0; }
@@ -23587,6 +23660,7 @@ static int mfx_present_frame_body(const tex_t *t, double period, int discard) {
             static id<MTL4CounterHeap> heap; static double hz;   // GPU time of the MetalFX part, for the statistics line
             if (!heap) { MTL4CounterHeapDescriptor *hd = [MTL4CounterHeapDescriptor new]; hd.type = MTL4CounterHeapTypeTimestamp; hd.count = 6;
                          NSError *e = nil; heap = [g_dev newCounterHeapWithDescriptor:hd error:&e]; hz = (double)[g_dev queryTimestampFrequency]; }
+            if (slot < 3) { g_mfx_hdr_white[slot] = g_hdr_frame_uniform.v[3]; g_mfx_hdr_peak[slot] = g_hdr_frame_peak; }   // as hdr_capture keeps them for the game's frame
             NSArray *frame_resources = mfx_frame_encode(cb, slot, heap, (NSUInteger)a * 2);
             cb_submit_label(cb, atomic_load(&g_cur_frame), "interpolation", 0, 0);
             [cb endCommandBuffer];
@@ -23711,6 +23785,7 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
         }
     }
 #endif
+    if (taa_dump_due()) { mtl_finish_gpu(); taa_dump((long)atomic_load(&g_cur_frame)); }   // TOTK_TAA_DUMP (diagnostic): after the frame's passes, with or without interpolation
     pthread_mutex_lock(&g_pq_mu);
     while (g_pq_in - g_pq_done >= PQ) pthread_cond_wait(&g_pq_cv, &g_pq_mu);   // 队满才等；正常由 AcquireTexture 先挡住 | Wait only when the queue is full; normally AcquireTexture blocks first
     pq_item *it = &g_pq[g_pq_in % PQ]; *it = (pq_item){*t, period, atomic_load(&g_cur_frame), {0}, CACurrentMediaTime(), islot, 0, 0, ring};
