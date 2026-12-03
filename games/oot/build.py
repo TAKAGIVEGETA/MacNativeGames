@@ -16,6 +16,11 @@ if str(GAME.parents[1]) not in sys.path:sys.path.append(str(GAME.parents[1]))   
 from tools.port_app.make_path import make_path  # noqa: E402  every port's make WORK= (issue #2284)   # first here (#2045)
 VERSION='oot'
 TITLE='0400486024DEC000'
+# The App's languages, Info.plist CFBundleLocalizations: macOS offers a per-app language in System Settings only for an app
+# that lists them (#2406: "the app does not support additional languages"), as build_app.py GAME_LANGUAGES. Exactly the
+# languages of the RomFS's Mals message archives (assets/romfs-v131072.tsv.gz: JPja, US/EUen, US/EUes, US/EUfr, USpt,
+# EUde, EUit, EUnl, EUru, EUpl, KRko, CNzh, TWzh), each reached by runtime/game_language.h (tests/test_oot_languages.py).
+APP_LOCALIZATIONS=('en','ja','fr','de','es','it','nl','ru','pl','ko','zh-Hans','zh-Hant','pt-BR')
 
 def build_helpers():
     root=str(GAME.parents[1])
@@ -596,6 +601,10 @@ def package_app(work,tree,out,game_data_mode='app',game_data_folder=None,shared=
     made=subprocess.run([sys.executable,GAME/'scripts/make_vr_rig.py','--romfs',tree/'extracted/oot/romfs','--output',vr_rig])
     if made.returncode:print('   VR models could not be made: first person in VR shows his whole body',flush=True)
     took('VR models')
+    vr_icons=tree/'extracted/oot/vr-icons'   # the game's item icons for the VR item wheel; without them it shows the names
+    iconed=subprocess.run([sys.executable,GAME/'scripts/make_vr_icons.py','--romfs',tree/'extracted/oot/romfs','--output',vr_icons])
+    if iconed.returncode:print('   VR item icons could not be made: the VR item wheel shows names',flush=True)
+    took('VR item icons')
     temporary=out.with_name('.'+out.name+'.ready')
     if temporary.exists():raise ValueError('unfinished App staging directory exists; left untouched: '+str(temporary))
     mac=temporary/'Contents/MacOS';res=temporary/'Contents/Resources';data=res/'totk'
@@ -624,6 +633,7 @@ def package_app(work,tree,out,game_data_mode='app',game_data_folder=None,shared=
                     ignore=shutil.ignore_patterns('romfs.bin','.romfs-verified*'))
     shutil.copytree(opening_overlay,data/'extracted/oot/romfs-patches',copy_function=clone_file)
     if not made.returncode:shutil.copytree(vr_rig,data/'extracted/oot/vr-rig',copy_function=clone_file)
+    if not iconed.returncode and vr_icons.is_dir():shutil.copytree(vr_icons,data/'extracted/oot/vr-icons',copy_function=clone_file)
     # Reuse the repository's existing game-data packaging. Its signed helper
     # avoids hashing an unchanged 26 GB image on every native runtime update.
     build_app=build_helpers()
@@ -649,8 +659,8 @@ def package_app(work,tree,out,game_data_mode='app',game_data_folder=None,shared=
     # VideoToolbox is the primary AV1 decoder; the bounded dav1d fallback is linked statically (build_app.codec_libraries
     # builds it from its pinned source), so the App carries no dylib for it, only its license.
     clone_file(GAME/'third_party/dav1d-COPYING',res/'licenses/dav1d-COPYING')
-    info=dict(CFBundleDevelopmentRegion='en',CFBundleExecutable='OcarinaOfTime',CFBundleIdentifier='org.macnativegames.oot',CFBundleName='Ocarina of Time',CFBundleDisplayName='Ocarina of Time',CFBundlePackageType='APPL',CFBundleShortVersionString='131072',CFBundleVersion='131072',LSMinimumSystemVersion='26.0',NSHighResolutionCapable=True,LSSupportsGameMode=True,GCSupportsControllerUserInteraction=True)
-    icon=tree/'build/AppIcon.icns'   # the game's icon (assets/app-icon.json, made by build), as build_app.py puts it in the app
+    info=dict(CFBundleDevelopmentRegion='en',CFBundleExecutable='OcarinaOfTime',CFBundleIdentifier='org.macnativegames.oot',CFBundleName='Ocarina of Time',CFBundleDisplayName='Ocarina of Time',CFBundlePackageType='APPL',CFBundleShortVersionString='131072',CFBundleVersion='131072',LSMinimumSystemVersion='26.0',NSHighResolutionCapable=True,LSSupportsGameMode=True,GCSupportsControllerUserInteraction=True,CFBundleLocalizations=list(APP_LOCALIZATIONS))
+    icon=tree/'build/AppIcon.icns'   # the game's icon (assets/app-icon-original.json, made by build), as build_app.py puts it in the app
     if icon.is_file():clone_file(icon,res/'AppIcon.icns');info['CFBundleIconFile']='AppIcon'
     # The microphone, off unless the settings panel's switch is on (runtime/audio_input.h, app/launcher.m microphone_setting):
     # macOS shows this when it asks; without it the request ends the process
@@ -971,8 +981,10 @@ def build(args, source):
     (tree/'build/shader-map.tsv').write_text('# TOTK control-code-sha256-v1\n')
     print('native-runtime',flush=True)
     build_runtime(work,logs/'native-runtime.log',2,env)
-    icon_spec=GAME/'assets/app-icon.json'   # the dump has no Control data: the pinned official image, as Donkey Kong Bananza
-    if icon_spec.is_file():run([py,'scripts/extract_app_icon.py','--source-spec',icon_spec,'--output','build/AppIcon.icns'],'app-icon')
+    icon_spec=GAME/'assets/app-icon-original.json'   # the dump has no Control data: an original icon (game name, colours), as Donkey Kong Bananza; never Nintendo's image (user 2026-12-01)
+    if icon_spec.is_file():   # optional: an icon that cannot be drawn only costs the icon, never the build
+     try:run([py,'scripts/extract_app_icon.py','--original',icon_spec,'--output','build/AppIcon.icns'],'app-icon')
+     except subprocess.CalledProcessError:print('   no app icon, the app gets the default one (logs/app-icon.log says why)',flush=True)
     mode='full' if device else shader_mode()
     if mode=='none':print('Shaders are not bundled (OOT_BUNDLE_SHADERS=0): translated at first use',flush=True)
     else:

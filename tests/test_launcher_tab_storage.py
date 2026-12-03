@@ -80,7 +80,9 @@ class StorageTab(unittest.TestCase):
     def test_a_deleted_recorded_folder_and_an_app_recording_none_are_said(self):
         shutil.rmtree(self.work)
         self.assertEqual(self.ok('state')['folders'][0]['kind'], 'recreated')
-        record(self.app, self.tmp / 'gone/disk/totk')
+        record(self.app, self.tmp / 'gone/folder/totk')   # deleted with the folder it was in, its disk connected
+        self.assertEqual(self.ok('state')['folders'][0]['kind'], 'recreated')
+        record(self.app, Path('/Volumes/mng-no-such-disk-for-tests/work/totk'))   # a disk that is not connected
         self.assertEqual(self.ok('state')['folders'][0]['kind'], 'unreachable')
         self.assertIn('cannot be found', self.refused('clean', folder='work'))
         info = plistlib.loads((self.app / 'Contents/Info.plist').read_bytes())
@@ -259,8 +261,8 @@ class StorageTab(unittest.TestCase):
         self.assertIn('build or an update is running', answer['error'])
         self.assertTrue((build / 'shader-bundles/ShaderData.bundle.previous-1').is_dir())
 
-    # the page's button is this safe clean (StorageTab.swift): checked in MNG-Launcher, its own repository since
-    # 2026-11-20 (tests/test_porting_contract.py)
+    # the page's button is this safe clean (StorageTab.swift): checked in
+    # launcher/tests/test_porting_contract.py
 
     def test_the_page_speaks_chinese(self):
         with mock.patch.dict(os.environ, {'MNG_LANG': 'zh'}):

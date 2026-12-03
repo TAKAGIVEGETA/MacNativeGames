@@ -158,6 +158,8 @@ static NSString *mtk_archive_key(NvShader *ts,NvShader *ms,NvShader *fs,const mt
     uint64_t variant=key->variant;[b appendBytes:&variant length:sizeof variant];
     return [@"m" stringByAppendingString:par_hash(b.bytes,b.length)];
 }
+static __thread int g_mtk_in_ahead;   // nvn_mesh_ahead.inc's threads: they never wait for themselves in mtk_build
+static id<MTLRenderPipelineState> mtk_ahead_wait(NSString *akey);   // nvn_mesh_ahead.inc
 /* The mesh pipeline for a filled key, on any thread (the first draw, the warm-up, or the packaging fill); nil and *error when
    Metal refuses it. Taken from the pipeline archive when its file holds it (*from_archive = 1); otherwise compiled, and a
    warm-up or fill thread writes it to the archive (par_add), as pso_new does for render pipelines. */
@@ -198,6 +200,10 @@ static id<MTLRenderPipelineState> mtk_build(NvShader *ts,NvShader *ms,NvShader *
         if(ps){par_count(1);atomic_fetch_add(&g_mtk_archive_hits,1);if(from_archive)*from_archive=1;return ps;}
         par_stale(akey);   // its file holds another description: written again (totk_pipeline_archive.h)
     }else par_lookup_note(PAR_MESH,akey,0,0,nil);
+    /* nvn_mesh_ahead.inc: the background is compiling this very pipeline (the game set its program earlier): wait for it and
+       take what it made, instead of compiling it a second time side by side (2026-11-30: one drawn while its ahead build
+       was running, 320 ms here). Not on the ahead threads themselves. */
+    if(akey&&!g_mtk_in_ahead){id<MTLRenderPipelineState> got=mtk_ahead_wait(akey);if(got)return got;}
     if(akey&&g_par_on){par_count(0);atomic_fetch_add(&g_mtk_archive_misses,1);}
     id<MTLRenderPipelineState> ps=[g_dev newRenderPipelineStateWithMeshDescriptor:m options:MTLPipelineOptionNone reflection:nil error:error];
     if(ps&&akey)par_add(g_dev,akey,m);
@@ -240,6 +246,7 @@ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     if(!g_mtk_geometry){   // the next start builds it ahead (mtk_warm_row); the geometry diagnostic's variant is not a pipeline of the game
         pso_skey sk;char hex[sizeof sk*2+1];pso_skey_from(&key.p,ms,fs,0,NULL,&sk);pso_skey_hex(&sk,hex);
         pso_user_record("M\t%s\t%s\n",ts?ts->key:"-",hex);
+        pso_contribute_mesh(ts?ts->key:NULL,&sk);   // and to the contribution file when the lists lack it (nvn_mtl.m)
     }
     return ps;
 }
@@ -260,11 +267,15 @@ static int mtk_row_parse(NSArray<NSString *> *c,NSMutableDictionary<NSString *,N
     r->key.task=(__bridge void *)(r->ts?r->ts->fn:nil);
     return 1;
 }
+/* A parsed M row's variant bits as a draw gives them (mtk_pso), its base mesh function and packing. */
+static void mtk_row_variant(mtk_row *r,id<MTLFunction> __strong *base,int *pack) {
+    int selected=0;*base=mtk_translation_function(r->ms,&selected);
+    *pack=mtk_pack_on()&&!((r->key.p.a2c&PSO_HDR)&&r->fs&&r->fs->hdr_fn);
+    r->key.variant=(*pack?4u:0u)|((uint64_t)selected<<3);
+}
 /* The pipeline of a parsed M row, with the variant bits a draw gives it (mtk_pso). */
 static id<MTLRenderPipelineState> mtk_row_build(mtk_row *r,NSError **error,int *from_archive) {
-    int selected=0;id<MTLFunction> base=mtk_translation_function(r->ms,&selected);
-    int pack=mtk_pack_on()&&!((r->key.p.a2c&PSO_HDR)&&r->fs&&r->fs->hdr_fn);
-    r->key.variant=(pack?4u:0u)|((uint64_t)selected<<3);
+    id<MTLFunction> base=nil;int pack=0;mtk_row_variant(r,&base,&pack);
     return mtk_build(r->ts,r->ms,r->fs,&r->key,base,pack,error,from_archive);
 }
 static void mtk_warm_row(NSArray<NSString *> *c,NSMutableDictionary<NSString *,NvShader *> *dict) {
@@ -374,11 +385,19 @@ static void mtk_encode(id<MTL4RenderCommandEncoder> en) {
 typedef struct { uint64_t frame; int chunk; uint32_t count, first; int indirect; char ts[17], ms[17], fs[17]; } mtk_ring_ent;
 #define MTK_RING 256
 static mtk_ring_ent g_mtk_ring[MTK_RING]; static uint64_t g_mtk_ring_n; static id<MTLBuffer> g_mtk_ring_args;
+/* OOT_MESH_PASS_SPLIT=2 (2026-11-20, off by default): the pass ends only where mesh draws and ordinary draws meet, so a
+   run of mesh draws shares one pass and the ordinary draws theirs (g_mtk_pass_mesh / g_mtk_pass_plain, cleared at every
+   pass end). Mode 1 cost the M1 Pro 5-15 fps in villages and by flowing water, where the submit / present thread waited
+   up to 250 ms a frame for the translation; mode 2 keeps the hang's condition (task + mesh draws beside ordinary draws in
+   one pass) away with far fewer passes. Measured in play on the M1 Pro (Kakariko, looking up): village frames from a 9
+   fps median to about 30 (the 30 lock), no GPU error, so 2 is the M1 / M2 default; OOT_MESH_PASS_SPLIT=1 is the
+   older one pass a mesh draw, 0 none. */
 static int mtk_split_on(void) {
     static int v=-1;
     if(v<0){const char *e=getenv("OOT_MESH_PASS_SPLIT");
-        v=e&&*e?atoi(e)!=0:![g_dev supportsFamily:MTLGPUFamilyApple9];
-        MLOG("[mesh] mesh draws %s (OOT_MESH_PASS_SPLIT%s)",v?"in render passes of their own":"share render passes",e&&*e?"":", by GPU family");}
+        v=e&&*e?atoi(e):[g_dev supportsFamily:MTLGPUFamilyApple9]?0:2;
+        if(v<0||v>2)v=1;
+        MLOG("[mesh] mesh draws %s (OOT_MESH_PASS_SPLIT=%d%s)",v==1?"in render passes of their own":v==2?"apart from ordinary draws, mesh runs sharing a pass":"share render passes",v,e&&*e?"":", by GPU family");}
     return v;
 }
 static int mtk_ring_on(void) { static int v=-1; if(v<0){const char *e=getenv("OOT_MESH_RING");v=e&&atoi(e)!=0;} return v; }
@@ -402,7 +421,7 @@ static void mtk_scratch_hang_report(void) {
     const uint32_t *h=g_mtk_scratch.contents;unsigned held=0;for(unsigned i=0;i<g_mtk_scratch_slots;i++)held+=h[MTK_SCRATCH_FLAGS+i]!=0;
     MLOG("【红】[mesh] at the GPU hang (frame %llu): device stage memory slots held %u of %u, counter %u, forced takes %u; mesh draws %s",
          (unsigned long long)atomic_load(&g_cur_frame),held,g_mtk_scratch_slots,h[0],h[MTK_SCRATCH_FORCED],
-         mtk_split_on()?"in render passes of their own":"share render passes");
+         mtk_split_on()==1?"in render passes of their own":mtk_split_on()==2?"apart from ordinary draws (OOT_MESH_PASS_SPLIT=2)":"share render passes");
 }
 static void mtk_ring_note(const p_draw *dw,NvShader *ts,NvShader *ms,NvShader *fs) {
     if(!mtk_ring_on())return;
@@ -467,7 +486,7 @@ static void mesh_tasks_draw(const p_draw *dw) {
             [g_commit_blocks addObject:^{[[NSData dataWithBytes:(uint8_t *)capture.contents+ca length:8]writeToFile:path atomically:YES];}];
         }
     }
-    if(mtk_split_on()&&g_enc)rp_end();
+    if(g_enc&&(mtk_split_on()==1||(mtk_split_on()==2&&g_mtk_pass_plain)))rp_end();
     if(mtk_ring_on()){mtk_ring_note(dw,ts,ms,pr->sh[1]);if(g_blit){enc_b_end(g_blit);g_blit=nil;}}
     mtk_geo_prepare(ms,pr->sh[1]);mtk_capture_storage(pr);
     g_geo_ras.pr=raster;g_pso_dirty=1;
@@ -475,6 +494,7 @@ static void mesh_tasks_draw(const p_draw *dw) {
     g_geo_ras.pr=nil;g_mtk.on=0;args_dirty_all();g_pso_dirty=1;
     mesh_indirect_written(pr);mesh_indirect_stats();
     mesh_batch_written(pr);
-    if(mtk_split_on()&&g_enc)rp_end();
+    if(mtk_split_on()==1&&g_enc)rp_end();
+    else if(mtk_split_on()==2&&g_enc)g_mtk_pass_mesh=1;
     static int once;if(!once++)MLOG("[mesh] first native draw: %u workgroups from %u",g_mtk.count,g_mtk.first);
 }
