@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Replace a player's RomFS mod folder for one game version with a mod's romfs/, and write its manifest.
 
-The app loads a RomFS mod while it plays, from
-~/Library/Application Support/MacNativeGames/TOTK/mods/<version> (runtime/romfs.c through TOTK_ROMFS_MODS). A build with
+Ocarina of Time's own copy of games/totk/scripts/mod_folder.py (2026-12-04): the app loads a RomFS mod while it plays, from
+~/Library/Application Support/MacNativeGames/OcarinaOfTime/mods/oot (runtime/romfs.c through TOTK_ROMFS_MODS, which
+app/launcher.m sets); MNG Launcher's Mods page calls install() for it (tools/builder/mod_library.apply). A build with
 --mod merges the mod's code patches; this module puts the data half there, and only when the build was asked to:
 build_app.py --install-mod-romfs says that folder may be replaced. Nothing here runs for a build that leaves the flag out.
 
@@ -32,10 +33,8 @@ import time
 
 def mods_folder(version):
     """<data>/mods/<version>: where the launcher points the game for a player's RomFS mods (runtime/romfs.c,
-    TOTK_ROMFS_MODS). <data> is the game's own folder (app/launcher.m, GAME_FOLDER): BotW for Breath of the Wild's
-    versions, TOTK for the others."""
-    game = 'BotW' if version.startswith('botw') else 'TOTK'
-    return Path.home() / 'Library/Application Support/MacNativeGames' / game / 'mods' / version
+    TOTK_ROMFS_MODS). <data> is the game's own folder (app/launcher.m, GAME_FOLDER): OcarinaOfTime."""
+    return Path.home() / 'Library/Application Support/MacNativeGames/OcarinaOfTime/mods' / version
 
 
 class InstallError(RuntimeError):
@@ -143,6 +142,16 @@ def install(mod, version, app, py, tree, *, say=print):
         staged.mkdir()
         copied = copy_tree(source, staged)
         manifest = _manifest(py, tree, staged, app, version, check=False)   # writes manifest.tsv inside the staged copy
+        try:                                # the 模型选择 page's list (OoT Character Select's names), beside the manifest
+            import importlib.util
+            spec = importlib.util.spec_from_file_location('oot_model_names', Path(__file__).with_name('model_names.py'))
+            model_names = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(model_names)
+            count = model_names.write(staged, app)
+            if count:
+                say(f'{count} character names for the 模型选择 page ({model_names.LIST})')
+        except Exception as e:              # the mod is installed either way; the page then says the list is missing
+            say(f'no character list for the 模型选择 page: {e}')
         # the tool names the folder it wrote into; that is the player's folder once the swap below is done, so name that
         manifest = [line.replace(str(staged), str(folder)) for line in manifest]
         if not (staged/'manifest.tsv').is_file():

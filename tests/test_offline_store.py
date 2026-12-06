@@ -24,8 +24,8 @@ sys.path.insert(0, str(REPO))
 from tools.deps import core, offline, offline_pack  # noqa: E402
 
 # The games the Launcher builds (tools/builder_jobs/repo.py GAMES) and the folder holding each one's build code
-GAME_FOLDERS = {'totk': 'totk', 'botw': 'totk', 'dkb': 'dkb', 'pkp': 'pokopia', 'oot': 'oot', 'dread': 'dread',
-                'tmnt': 'tmnt', 'acnh': 'acnh', 'eow': 'eow', 'odyssey': 'odyssey',
+GAME_FOLDERS = {'totk': 'totk', 'botw': 'totk', 'dkb': 'dkb', 'pkp': 'pokopia', 'oot': 'oot', 'fefw': 'fefw',
+                'dread': 'dread', 'tmnt': 'tmnt', 'acnh': 'acnh', 'eow': 'eow', 'odyssey': 'odyssey',
                 'xc3': 'xc3', 'kirby': 'kirby', 'mvdk': 'mvdk', 'wonder': 'wonder',   # the four since 2026-12-01
                 'ssbu': 'ssbu', 'ot0': 'ot0', 'ori': 'ori',   # and three more the same day (user: "第一档 加入")
                 'pokesv': 'pokesv', 'pla': 'pla', 'unicorn': 'unicorn', 'by3': 'by3', 'alc': 'alc', 'lm3': 'lm3',
@@ -50,6 +50,7 @@ SDK_COMMAND = re.compile(r"""['"]dotnet['"]\s*,\s*['"](?:build|restore|publish)[
                          r"""|"\$DOTNET"\s+publish|(?:program|prefix|env|path)\([^)]*['"]dotnet['"]""")
 # Code of the Launcher's games that runs the SDK but is never part of a player's build, and why
 SDK_NOT_IN_A_BUILD = {
+    'tools/tkmm/build.py': 'rebuilds the prebuilt tkmm_merge the repository holds (a development tool, DEV_SOURCES)',
     'games/tmnt/tools/totk_xlate/publish_native.sh': 'rebuilds the prebuilt translator the repository holds (a development tool)',
     'games/tmnt/tools/totk_xlate/publish_ios_lib.sh': 'an iOS library, run by no build script (a development tool)',
     'games/totk/tools/totk_xlate/publish_native.sh': 'rebuilds the prebuilt translator the repository holds (a development tool)',
@@ -57,6 +58,7 @@ SDK_NOT_IN_A_BUILD = {
     'games/oot/tools/totk_xlate/publish_native.sh': 'rebuilds the prebuilt translator the repository holds (a development tool)',
     'games/oot/tools/totk_xlate/publish_ios_lib.sh': 'rebuilds the prebuilt iOS translator library (a development tool)',
     'games/oot/tools/build_shader_service.py': 'rebuilds the prebuilt translator (a development tool, NOT_FETCHED)',
+    'games/fefw/tools/fefw_xlate/publish_native.sh': 'rebuilds the prebuilt translator the repository holds (a development tool)',
     'games/xc3/tools/totk_xlate/publish_native.sh': 'rebuilds the prebuilt translator the repository holds (a development tool)',
     'games/ssbu/tools/totk_xlate/publish_native.sh': 'rebuilds the prebuilt translator the repository holds (a development tool)',
     'games/ot0/tools/totk_xlate/publish_native.sh': 'rebuilds the prebuilt translator the repository holds (a development tool)',
@@ -73,7 +75,7 @@ def build_code():
         for p in (REPO / 'games' / folder).rglob('*'):
             parts = set(p.relative_to(REPO / 'games' / folder).parts)
             if p.is_file() and (p.suffix in ('.py', '.sh') or p.name == 'Makefile') and not (
-                    {'ios', 'tests', 'third_party', 'runtime', 'analysis', '__pycache__'} & parts):
+                    {'ios', 'tests', 'third_party', 'runtime', 'analysis', '__pycache__', '.venv'} & parts):
                 files.append(p)
     return files
 
@@ -111,6 +113,7 @@ class EveryDownloadIsCarried(unittest.TestCase):
         skipped |= {pins.SOURCES[n][1] for n in offline.NOT_CARRIED if n in pins.SOURCES}
         skipped |= {pins.SOURCES[n][1] for n in offline_pack.built_names()}   # carried made (built/), not as sources
         skipped |= {pins.PACKAGES[n][1] for n in offline.NOT_CARRIED if n in pins.PACKAGES}
+        skipped |= {url for _, url, _ in pins.DEV_SOURCES.values()}   # a development tool's source: no build fetches it
         unexplained = []
         for path in build_code():
             rel = str(path.relative_to(REPO))

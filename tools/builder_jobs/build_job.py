@@ -54,7 +54,7 @@ def same_version(plan, update_plan):
     when it is known: a card image without [vNNN] in its name, or files of another version, take the full build."""
     if update_plan.get('game') != plan.get('game'):
         return False
-    if plan['game'] == 'oot':   # one version is built (131072), checked by the build itself
+    if plan['game'] in ('oot', 'fefw'):   # one version is built (131072), checked by the build itself
         return True
     if plan['game'] == 'tmnt':
         return update_plan.get('version') == 'v0' and not plan.get('update')
@@ -118,7 +118,9 @@ def command(request, python=sys.executable):
     work = b.default_work(out, plan['game'])[0] if out.is_dir() or not work_root else Path(work_root).expanduser() / plan['game']
     if out.is_dir():
         up = express_plan(out, python, quick=bool(request.get('quick')))
-        if up['kind'] in ('express', 'fast') and same_version(plan, up):
+        from tools.builder_jobs import code_mods   # the code mods switched on differ from the app's: a full build merges them
+        home = Path(os.environ.get('MNG_HOME') or Path.home())
+        if up['kind'] in ('express', 'fast') and same_version(plan, up) and not code_mods.pending(plan, home, out):
             return (repo.UPDATE_RUNTIME, [str(out)] + (['--seed'] if up['kind'] == 'fast' else []), Path(up['work']), out,
                     up['kind'], plan['game'])
     argv = [plan['base']]

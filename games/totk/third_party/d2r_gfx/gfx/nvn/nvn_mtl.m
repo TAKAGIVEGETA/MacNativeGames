@@ -2017,6 +2017,15 @@ static inline void m4_end_render(id<MTL4RenderCommandEncoder> e) {   // end of a
 typedef struct { char kind; uint32_t w, h, fmt, nc, nload, nstore, depth, dispatches; uint64_t draw0, pass; char key[128]; } pt_ent;
 #define PT_MAX 2048
 static _Atomic uint64_t g_cur_frame; static uint64_t g_stat_draw, g_stat_pass;   // tentative declarations, defined further down
+#ifdef GAME_BOTW   /* #2138: what this frame drew of the world, for its present (botw_transition_hold.h, botw_th_present) */
+#include "botw_transition_hold.h"
+static unsigned g_th_depth, g_th_dispatch;
+#define BOTW_TH_NOTE_DEPTH() (g_th_depth++)
+#define BOTW_TH_NOTE_DISPATCH() (g_th_dispatch++)
+#else
+#define BOTW_TH_NOTE_DEPTH() ((void)0)
+#define BOTW_TH_NOTE_DISPATCH() ((void)0)
+#endif
 static _Atomic uint64_t g_stat_views;   // texture views made for texture ids (mtl_view_stats; the long-frame log's detail)
 /* A one-off GPU result read before the GPU wrote it (TOTK_SYNC_LAG). The game reads what the GPU wrote into a pool after
    nvnMemoryPoolInvalidateMappedRange. With the sync lag its wait for the newest submission settles for the one before,
@@ -3956,7 +3965,40 @@ static _Atomic uint64_t g_ser_chg[SER_CHG_N];
 #define SER_LAST_N 4096
 static _Atomic uint64_t g_ser_last[SER_LAST_N], g_ser_last_all;
 static inline unsigned ser_last_slot(uint64_t serial) { return (unsigned)((serial * UINT64_C(0x9E3779B97F4A7C15)) >> 52) & (SER_LAST_N - 1); }
-static void ser_bump_locked(uint64_t serial) {
+/* OOT_SER_BUMP_SITES=1 (diagnostic switch, kept by the user's choice 2026-12-05: "留成正式的诊断开关"): who steps the serial
+   generation, by the two return addresses above ser_bump_locked (function + offset and the offset in the image), the top 12
+   every 600 frames. Steps past SER_CHG_N between two uses of a descriptor pool make its next validation whole; this names
+   who made them (it found the finalised-texture loop above g_dead_dummy). Called under g_smu; off, one load of a static. */
+typedef struct { void *a, *b; uint64_t n; } ser_site_t;
+static __attribute__((noinline)) void ser_bump_site_note(void *a, void *b) {
+    static int on = -1; if (on < 0) on = getenv("OOT_SER_BUMP_SITES") != NULL;
+    if (!on) return;
+    enum { SITES = 512 }; static ser_site_t site[SITES]; static uint64_t last, total;
+    uint64_t h = ((uint64_t)(uintptr_t)a * UINT64_C(0x9E3779B97F4A7C15)) ^ (uint64_t)(uintptr_t)b;
+    for (unsigned i = 0; i < SITES; i++) {
+        ser_site_t *s = &site[(h + i) % SITES];
+        if (!s->n) { s->a = a; s->b = b; }
+        if (s->a == a && s->b == b) { s->n++; break; }
+    }
+    total++;
+    uint64_t f = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
+    if (f < last + 600) return;
+    last = f;
+    ser_site_t top[12] = {{0}};
+    for (unsigned i = 0; i < SITES; i++) for (unsigned j = 0; j < 12; j++) if (site[i].n > top[j].n) { memmove(&top[j + 1], &top[j], (11 - j) * sizeof *top); top[j] = site[i]; break; }
+    MLOG("[ser-bump] F%llu: %llu steps since the last line, top sites:", (unsigned long long)f, (unsigned long long)total);
+    for (unsigned j = 0; j < 12 && top[j].n; j++) {
+        Dl_info da = {0}, db = {0}; dladdr(top[j].a, &da); dladdr(top[j].b, &db);
+        MLOG("[ser-bump]   %llu  %s+%#lx (image %#lx)  <-  %s+%#lx (image %#lx)", (unsigned long long)top[j].n,
+             da.dli_sname ? da.dli_sname : "?", (unsigned long)((char *)top[j].a - (char *)(da.dli_saddr ? da.dli_saddr : top[j].a)),
+             (unsigned long)((char *)top[j].a - (char *)da.dli_fbase),
+             db.dli_sname ? db.dli_sname : "?", (unsigned long)((char *)top[j].b - (char *)(db.dli_saddr ? db.dli_saddr : top[j].b)),
+             (unsigned long)((char *)top[j].b - (char *)db.dli_fbase));
+    }
+    memset(site, 0, sizeof site); total = 0;
+}
+static __attribute__((noinline)) void ser_bump_locked(uint64_t serial) {
+    ser_bump_site_note(__builtin_return_address(0), __builtin_frame_address(1) ? __builtin_return_address(1) : NULL);
     dp_add(serial ? DP_SERIAL : DP_ALL, 1);
     uint64_t g = atomic_load_explicit(&g_ser_gen, memory_order_relaxed) + 1;
     atomic_store_explicit(&g_ser_chg[g % SER_CHG_N], serial, memory_order_relaxed);
@@ -4109,11 +4151,24 @@ static uint64_t *g_dead_put; static int g_dead_put_n, g_dead_put_cap; static uin
    what making them costs; a texture is counted for the request that makes it, the first of its submission. "flag dead_dummy <mask>"
    (independent of OOT_DEAD_TEX) gives requests by texture ID no texture instead (1 outside pool tables, 2 pool tables with a proved
    demand set, 4 whole pool tables), to see in one session whether the picture depends on them. Direct uses of a texture object
-   (render targets, copies) are counted apart and cannot be switched off here. */
+   (render targets, copies) are counted apart and cannot be switched off here.
+   Whole pool tables give no texture by default (mask 4, 2026-12-05, user: "根修"): a whole table is validated entry by entry,
+   whether or not any draw names the entry, and the game leaves the texture IDs of its per-frame render targets registered after
+   it registers each new one under another ID, so a whole validation met thousands of IDs whose texture was finalised and whose
+   storage held no texture of that layout (one that does is followed: tex_by_id_p). Making a texture for each (dead_put_note)
+   and dropping it at the end of the submission (dead_put_flush) stepped the serial generation twice per texture; past
+   SER_CHG_N steps between two uses of a pool the next validation was whole again, so it never stopped. With the community mod
+   OoT Character Select (about 28,000 registered IDs, 14,000 without) Ocarina of Time made 2,795 such textures a frame (4.4 GB,
+   OOT_DEAD_TEX: all by whole pool tables), the generation stepped about 11,600 times a frame (OOT_SER_BUMP_SITES: serial_put
+   from tex_mtl_p and serial_del from dead_put_flush), every validation was whole (descriptor profile: 198 of 198, reason 4)
+   and a frame took 33-84 ms against 11.6 ms without the mod. With mask 4: no such texture, about 170 steps a frame, no more
+   whole validations for overflow, 17.6 ms; screenshots before and after differ no more than two before (4-6 % against 2-5 %
+   of pixels by > 48, people walking). On hardware such a descriptor reads memory now laid out for other textures: nothing
+   to reproduce (2026-11-09 too: masks 4/6/7 in Ocarina of Time changed no picture). "flag dead_dummy 0" makes them again. */
 enum { DEAD_SRC_BIND, DEAD_SRC_POOL_PROVED, DEAD_SRC_POOL_WHOLE, DEAD_SRC_DIRECT, DEAD_SRC_N };
 static _Thread_local uint8_t g_dead_src, g_dead_by_id;   // on this thread: the requester by texture ID, and whether tex_by_id_p is asking
 static uint64_t g_dead_made[DEAD_SRC_N], g_dead_bytes[DEAD_SRC_N], g_dead_skipped[DEAD_SRC_N], g_dead_unique; static totk_serial_set g_dead_seen;
-static _Atomic uint64_t g_dead_ns; static _Atomic int g_dead_dummy;
+static _Atomic uint64_t g_dead_ns; static _Atomic int g_dead_dummy = 1 << DEAD_SRC_POOL_WHOLE;   // see above: whole pool tables by default
 static int dead_stat_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("OOT_DEAD_TEX"); on = e && *e && strcmp(e, "0"); } return on; }
 static int serial_is_dead(uint64_t k) { pthread_mutex_lock(&g_smu); int d = totk_serial_has(&g_dead_serial, k); pthread_mutex_unlock(&g_smu); return d; }
 /* 2026-10-20: a finalised serial is forgotten (dropped from g_dead_serial and g_gpu_owned) once nothing can bring it back:
@@ -4520,7 +4575,7 @@ void dm_gfx_set_flag(const char *name, int v) {
         MLOG("[flag] no effect %s", name + 3); return;
     }
     if (!strcmp(name, "dead_stats")) { dead_stat_print(atomic_load(&g_cur_frame)); return; }
-    if (!strcmp(name, "dead_dummy")) { atomic_store(&g_dead_dummy, v); MLOG("[flag] dead_dummy = %d (1 bindings, 2 pool tables with a proved demand set, 4 whole pool tables)", v); return; }
+    if (!strcmp(name, "dead_dummy")) { atomic_store(&g_dead_dummy, v); MLOG("[flag] dead_dummy = %d (1 bindings, 2 pool tables with a proved demand set, 4 whole pool tables; 4 is the default)", v); return; }
 #ifdef GAME_OOT
     if (!strcmp(name, "net_bypass")) { extern void netbp_set_flag(int); netbp_set_flag(v); return; }
     if (!strcmp(name, "net_copy")) { extern void netbp_copy_set_flag(int); netbp_copy_set_flag(v); return; }   // OOT: the network at the canvas size replaced by a copy   // OOT: oot_net_bypass.inc
@@ -7618,6 +7673,7 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex(int clear_only) {
     }
     // clear_only：0 全挂 1 只为清除 2 深度模板都不挂 3 只挂模板 4 只挂深度（3 / 4 由 pass_ds_need 前瞻证明整通道只用那一项）
     // clear_only: 0 attach all 1 only for clears 2 neither depth nor stencil attached 3 stencil only 4 depth only (3 / 4: the pass_ds_need lookahead proves the whole pass uses only that one)
+    if (R.rt.depth && clear_only != 2 && (R.clear_d || R.clear_s)) BOTW_TH_NOTE_DEPTH();   // #2138: this frame cleared a depth-stencil target
     if (R.rt.depth && clear_only == 3) {   // 只挂模板：合一格式的深度平面不进 tile、不读不写（Metal 允许深度附件空、模板附件挂合一贴图） | Stencil only: the depth plane of the combined format does not enter the tile and is neither read nor written (Metal allows an empty depth attachment with the combined texture on the stencil attachment)
         attach(sa, R.rt.depth, &R.rt.dview, R.rt.has_dview);
         MTLPixelFormat pf = sa.texture.pixelFormat;
@@ -9615,7 +9671,7 @@ static void *tex_by_id_p(int tid) {   // 调用方持 g_rmu | Caller holds g_rmu
         }
     }
     rp->dead_pending = (uint8_t)dead;
-    if (dead && !rp->view && (atomic_load_explicit(&g_dead_dummy, memory_order_relaxed) >> g_dead_src & 1)) { g_dead_skipped[g_dead_src]++; return NULL; }   // diagnostic (flag dead_dummy)
+    if (dead && !rp->view && (atomic_load_explicit(&g_dead_dummy, memory_order_relaxed) >> g_dead_src & 1)) { g_dead_skipped[g_dead_src]++; return NULL; }   // flag dead_dummy; whole pool tables by default (see g_dead_dummy)
     /* TOTK: the stored view is compared by pointer (cur, view_parent: no retain, no parentTexture message); a strong local
        was a retain + release each time a guest write or serial step sent a bound texture through here. */
     if (rp->view) {   // 序号表或客体内存有过变动：核基贴图是否被重传换新，换了则视图作废 | The serial table or guest memory has changed: check whether the base texture was re-uploaded and replaced; if so the view is invalidated
@@ -14800,7 +14856,10 @@ static void pool_demand_prepare(__unsafe_unretained NvShader *sh) {
     if(atomic_exchange(&g_pool_wait_dump,0))MLOG("[pool-wait-stats] precise=%d prior=%llu current=%llu wait-ms=%.3f capture-new=%llu",pool_wait_precise_on(),(unsigned long long)g_pool_wait_prior,(unsigned long long)g_pool_wait_current,(double)g_pool_wait_ns/1e6,(unsigned long long)g_pool_input_misses);
     for(uint64_t bits=sh->pool_demand_set;bits;bits&=bits-1){int a=__builtin_ctzll(bits);sh->pool_demand[a]=nil;sh->pool_demand_bytes[a]=NULL;}
     sh->pool_demand_set=0;sh->pool_capture_mask=0;memset(sh->pool_hint,0,sizeof sh->pool_hint);
-    int gate=!pool_demand_on()?1:!usnap_on()?2:totk_vpool_aliases_used()?3:pool_draw_writes(sh)?4:0;
+    /* reason 3 (any virtual alias anywhere) is gone (2026-12-05): a source in an aliased range falls back alone
+       (reason 6 below). Ocarina of Time maps its 686 MB physical pool whole into a virtual pool once its storage is
+       16 KiB aligned (with the OoT Character Select mod it is): the global answer then turned every proof off. */
+    int gate=!pool_demand_on()?1:!usnap_on()?2:pool_draw_writes(sh)?4:0;
     if(gate){static unsigned reports[5];g_pool_demand_excluded++;if(reports[gate]++<2)MLOG("[descriptor-demand-excluded] shader=%s stage=%d reason=%d",sh->key,sh->stage,gate);return;}
     int n=S.tex_pool_n-S.tex_base;if(n<=0||n>1048576)return;
     size_t words=((size_t)n+63)/64;
@@ -14811,13 +14870,13 @@ static void pool_demand_prepare(__unsafe_unretained NvShader *sh) {
             int i=__builtin_ctzll(bits);const nvn_rbind *sb=&sh->rf.b[i];
             if(sb->kind!=NVN_RB_SBUFP||sb->rw||sb->reg>=16){reason=1;valid=0;break;}
             const p_bind_buf *u=&S.ssbo[sh->stage][sb->reg];
-            reason=!u->addr||!u->size?2:u->size>(16u<<20)?3:u->size%4?4:!mtl_addr_known(u->addr,u->size)?5:0;
+            reason=!u->addr||!u->size?2:u->size>(16u<<20)?3:u->size%4?4:!mtl_addr_known(u->addr,u->size)?5:totk_vpool_range_aliased(u->addr,u->size)?6:0;
             if(reason){failed_addr=u->addr;failed_size=u->size;valid=0;break;}
             if(pool_input_find(u))continue; // unchanged, already synchronized immutable input
             uint64_t writer=pool_range_write_fence(u);if(writer){pool_wait_trace(sh,u,"storage");wait=MAX(wait,writer);}
         }
         if(!valid){
-            static unsigned reports[6];if(reason<6&&reports[reason]++<4)MLOG("[descriptor-demand-fallback] shader=%s stage=%d pool=%d sources=%llx reason=%d addr=%llx size=%llu",sh->key,sh->stage,b->aid,sources,reason,failed_addr,failed_size);
+            static unsigned reports[7];if(reason<7&&reports[reason]++<4)MLOG("[descriptor-demand-fallback] shader=%s stage=%d pool=%d sources=%llx reason=%d addr=%llx size=%llu",sh->key,sh->stage,b->aid,sources,reason,failed_addr,failed_size);
             g_pool_demand_fallback++;continue;
         }
         if(wait){
@@ -18092,6 +18151,7 @@ static void clear_ds_core(id<MTL4RenderCommandEncoder> en, const uint32_t cfmt[8
     enc_r_draw(en, MTLPrimitiveTypeTriangle, 0, 3);
 }
 static void clear_ds_quad(const p_clear_ds *c) {
+    BOTW_TH_NOTE_DEPTH();   // #2138
     mtk_pass_plain_draw();
     dsnap_clear();   // the clear changes depth/stencil: a later reader copies again
     gpu_path_on("TOTK_GPU_MIDCLEAR", "mid-pass / masked / scissored depth-stencil clear");
@@ -20994,6 +21054,7 @@ static int ind_split(void) {
 }
 static uint64_t g_ind_splits;
 static void dispatch(const p_dispatch *dp) {
+    BOTW_TH_NOTE_DISPATCH();   // #2138: the frame computes (the world's frames do; the cleared transition frames do not)
     /* An empty grid has no invocations. Metal's direct-dispatch API rejects
        zero dimensions (BotW's ordinary loading path submits them), so leave
        the current encoder and its pending work unchanged. A recorded indirect
@@ -23845,6 +23906,38 @@ void mtl_link_pause(int on);
 // When turned on, also clear the frames already queued: the system first stops the display-link callback and only afterwards notifies about going to the background, and in that gap the game has already filled the swapchain and is stuck at "before acquiring the next texture, wait for its previous present to be processed"
 // (hle_nvn.c nvnWindowAcquireTexture -> mtl_present_wait). Without clearing, the game cannot advance a single tick during those 2.5 seconds of waiting for the save, and the save is not written (the same pattern three times in player logs: 3 frames queued, 0 submits)
 void mtl_present_discard(int on) { atomic_store(&g_present_discard, on != 0); if (on) present_drop_for_suspend(); }
+/* A game asks for its frames to be left out for a moment, the screen keeping the last picture (Ocarina of Time's 模型选择
+   swap, games/oot/runtime/oot_model_swap.h, 2026-12-05: while the residents are paused and the player is made again).
+   Unlike mtl_present_discard nothing queued is dropped and no count moves: the presents' own bookkeeping
+   (DM_NVN_TSV @presented_ms) went on missing after the swap when the background path was used for this. */
+static _Atomic int g_present_hold;
+void mtl_present_hold(int on) { atomic_store(&g_present_hold, on != 0); }
+/* Presents left out (discard or hold) take no ticket, so the n-th present is no longer the n-th ticket: the frame record
+   (hle_nvn.c @presented_ms, looked up by ticket) went on missing for the rest of the session after one such frame
+   (2026-12-05, the 模型选择 swap; a trip to the background did the same). The record counts tickets as presents - this. */
+static _Atomic uint64_t g_present_skipped;
+uint64_t mtl_present_skipped(void) { return atomic_load_explicit(&g_present_skipped, memory_order_relaxed); }
+#ifdef GAME_BOTW
+/* #2138 (botw_transition_hold.h): 1 = leave this frame's present out, the screen keeps the last world picture. Called at
+   every present (the frame's counters start over); allowed = 0 (frame interpolation, no window texture) only keeps count. */
+double runtime_frame_step_seconds(void) __attribute__((weak));   // runtime/game_patches_botw.c: the game time this frame added
+static int botw_th_present(int allowed) {
+    static botw_th_state st; static uint64_t draw0, held, first, last, transitions; static int on = -1, run;
+    if (on < 0) { const char *e = getenv("TOTK_TRANSITION_HOLD"); on = !(e && !strcmp(e, "0")); if (!on) MLOG("[botw] #2138 transition hold off (TOTK_TRANSITION_HOLD=0)"); }
+    uint64_t draws = g_stat_draw - draw0, frame = atomic_load(&g_cur_frame); draw0 = g_stat_draw;
+    unsigned depth = g_th_depth, comp = g_th_dispatch; g_th_depth = g_th_dispatch = 0;
+    double step = runtime_frame_step_seconds ? runtime_frame_step_seconds() : 0;
+    int hold = botw_th_decide(&st, depth, comp, draws, step) && on && allowed;
+    if (hold) { if (!run++) first = frame; last = frame; held++; }
+    else if (run) {   // one line per transition (the first 20, then every 100th): which frames were left out
+        if (++transitions <= 20 || transitions % 100 == 0)
+            MLOG("[botw] #2138 frames F%llu..F%llu not presented (%d): no world drawn, inside the 30 Hz frame after the last world frame; next presented F%llu (%llu draws); %llu frames in %llu transitions",
+                 (unsigned long long)first, (unsigned long long)last, run, (unsigned long long)frame, (unsigned long long)draws, (unsigned long long)held, (unsigned long long)transitions);
+        run = 0;
+    }
+    return hold;
+}
+#endif
 /* TOTK_MFX: at the game's present (game thread; this frame's submission is committed, the next one not yet started):
    remember the presented texture for the canvas search, encode motion vectors and the interpolated frame between the
    previous and this frame in a command buffer of its own (GPU order: after this frame, before the next), reset the
@@ -23922,7 +24015,11 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
         g_fl_passes[0] = 0; g_fl_npass = 0; g_fl_cam_pass = -1; g_fl_cam_fov = -1; g_fl_body = 0; g_fl_body_any = 0; g_fl_allpass = 0; g_fl_t1 = 0;
     }
     if (g_vr_cam_taken && !mfx_enabled()) { g_vr_cam_taken = 0; g_mfx.want_cam = 0; }
-    int discard = atomic_load(&g_present_discard), islot = mfx_enabled() && t ? mfx_present_frame(t, period, discard) : -1;
+    int discard = atomic_load(&g_present_discard) || atomic_load(&g_present_hold);
+#ifdef GAME_BOTW
+    if (botw_th_present(!discard && t && !mfx_enabled())) discard = 2;   // #2138: a cleared frame between the world and a menu
+#endif
+    int islot = mfx_enabled() && t ? mfx_present_frame(t, period, discard) : -1;
     if (mfx_latch() && !mfx_enabled()) { g_mfx.scene_done = g_mfx.ui_cleared = g_mfx.depth_done = g_mfx.want_cam = 0; BOTW_MFX_FRAME_RESET() }   // key 2 / flag mfx_interp: the next frame is fully on or off
     if (t && !mfx_enabled() && uw_ratio()) uw_note_present(t);   // key 4: the canvas search (TOTK_MFX does it in mfx_present_frame)
     mtl_wb_eager();
@@ -23935,7 +24032,7 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
     if (atomic_load(&g_vr_camscan) > 0) atomic_fetch_sub(&g_vr_camscan, 1);
     if (atomic_load(&g_vr_palscan) > 0) atomic_fetch_sub(&g_vr_palscan, 1);
     if (atomic_load(&g_vr_meshlog) > 0) atomic_fetch_sub(&g_vr_meshlog, 1);
-    if (discard) return 0;   // 票号 0 = 没有待完成的上屏，取交换链贴图处不等 | Ticket number 0 = no pending present; the swapchain texture acquire does not wait
+    if (discard) { atomic_fetch_add_explicit(&g_present_skipped, 1, memory_order_relaxed); return 0; }   // 票号 0 = 没有待完成的上屏，取交换链贴图处不等 | Ticket number 0 = no pending present; the swapchain texture acquire does not wait
     if (t) { xv_check(t->serial, 0, 0, "出图"); if (g_xv_npresent < 128) g_xv_present[g_xv_npresent++] = t->serial; }
     static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, present_start);
     link_sync();

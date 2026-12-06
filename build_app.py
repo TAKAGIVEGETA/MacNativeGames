@@ -593,7 +593,7 @@ def app_game_data(app, version):
     return Path(app) / f'Contents/Helpers/GameData-{version}.bundle' if app else None
 
 
-def adopt_game_data(tree, app, version, folder, logs, *, index=None):
+def adopt_game_data(tree, app, version, folder, logs, *, index=None, expected_romfs=None):
     """The verified RomFS image of version taken from the app this build replaces (-o), instead of extracting it from the
     game file again: the app carries it in Contents/Helpers/GameData-<version>.bundle. Taken only when its size and SHA-256
     are the verified ones (expected-<version>.json), so folder ends with the image an extraction makes; it is indexed by
@@ -605,7 +605,7 @@ def adopt_game_data(tree, app, version, folder, logs, *, index=None):
     by import_dump.py from the dump folder's listing."""
     bundle = app_game_data(app, version)
     image = bundle / 'Contents/Resources/romfs.bin' if bundle else None
-    want = VERSIONS[version]['romfs']
+    want = expected_romfs or VERSIONS[version]['romfs']
     try:
         if image is None or not image.is_file() or image.stat().st_size != want['size']:
             return False
@@ -2498,6 +2498,21 @@ def write_main_build_id(nso, target):
     target.write_text(build_id.hex().upper() + '\n')
 
 
+def write_rewritten_words(retail, res, version, game):
+    """The cheats' record of the words of main the app changed (scripts/rewritten_words.py, read by runtime/cheats.c: a
+    cheat writes main's code only over retail words). Tears of the Kingdom only, the game with the 金手指 page. retail:
+    the verified retail main of the work folder; the rewritten image is the app's own copy."""
+    if game != 'totk':
+        return
+    patched = res / f'rewritten/{version}/main.patched.bin'
+    if not (retail.is_file() and patched.is_file()):
+        say(f'   no {retail if not retail.is_file() else patched}: no cheat record, so cheats will not change main\'s code')
+        return
+    import rewritten_words
+    count = rewritten_words.write(retail, patched, res / f'extracted/{version}/exefs/main.rewritten-words')
+    say(f'   cheats: {count} words of main are the app\'s own (main.rewritten-words)')
+
+
 def app_modules(version):
     """The rewritten modules an app of this version carries: the ones its verified values name (rewritten_sha256), which the
     rewrite made and checked. Not a fixed main / sdk / subsdk0: Bananza has no subsdk0 (2026-11-12: its first app build
@@ -2520,6 +2535,7 @@ def step_app(tree, out, logs, *, version="v0", game='totk', game_data='app', gam
     for rel in files:
         clone(tree / rel, res / rel)
     write_main_build_id(tree / f'extracted/{version}/exefs/main', res / f'extracted/{version}/exefs/main.build-id')
+    write_rewritten_words(tree / f'extracted/{version}/exefs/main', res, version, game)
     for rel in (f'extracted/{version}/romfs-patches', f'extracted/{version}/romfs-patches-out', 'extracted/firmware/shared-fonts'):
         if (tree / rel).is_dir():   # Breath of the Wild has no RomFS overlays
             copy_tree(tree / rel, res / rel)
@@ -3013,11 +3029,15 @@ def main_ns2(args, dump):
     if args.platform == 'visionos':
         raise BuildError('Switch 2 games currently support macOS and iOS')
     device_app = args.platform == 'ios'
-    if args.update or args.dlc or args.mod:
-        raise BuildError('a Switch 2 dump folder holds its update itself: leave out --update, --dlc and --mod')
+    if args.update or args.dlc:
+        raise BuildError('a Switch 2 dump folder holds its update itself: leave out --update and --dlc')
     title = ns2_source_title(dump)
     if title == '0400486024DEC000':
-        return build_oot(args, dump)
+        return build_oot(args, dump)        # --mod: Ocarina of Time merges a mod's code patches (games/oot/build.py)
+    if args.mod:
+        raise BuildError('--mod (code patches) is for Tears of the Kingdom and Ocarina of Time; leave it out for this game')
+    if title == '04007EF01F8AE000':
+        return build_fefw(args, dump)
     g = NS2.get(title or '')
     if not g:
         raise BuildError(f'{dump}: not a supported Switch 2 dump (title {title or "unknown"}); supported: '
@@ -3443,24 +3463,34 @@ def parse_args(argv):
     return ap.parse_args(argv)
 
 
-def build_oot(args, source):
-    # OOT carries its own runtime, GPU backend, rewriter and build inputs.
+def _build_standalone_ns2(args, source, version, executable, depth_mode):
     codec_libraries(args.platform)   # its Makefile links opus, libvpx and dav1d; an iOS build's build_deps.py runs cmake
     import importlib.util
-    spec = importlib.util.spec_from_file_location('oot_build', REPO / 'games/oot/build.py')
+    folder = REPO / f'games/{version}'
+    spec = importlib.util.spec_from_file_location(f'{version}_build', folder / 'build.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     try:
         out, tree, expected, shader_chain = module.build(args, source)
     except ValueError as e:   # the port's checks say what stopped it; the player reads it on the ERROR line (#2070)
         raise BuildError(str(e)) from e
-    record_ns2_device_build(tree, out, dict(version='oot', expected=expected, folder=REPO / 'games/oot',
-                           executable='OcarinaOfTime', depth_mode='runtime-device-state',
+    record_ns2_device_build(tree, out, dict(version=version, expected=expected, folder=folder,
+                           executable=executable, depth_mode=depth_mode,
                            shader_chain=shader_chain), args)
 
 
+def build_oot(args, source):
+    # OOT carries its own runtime, GPU backend, rewriter and build inputs.
+    return _build_standalone_ns2(args, source, 'oot', 'OcarinaOfTime', 'runtime-device-state')
+
+
+def build_fefw(args, source):
+    # Fire Emblem: Fortune's Weave carries its own runtime, GPU backend, rewriter and build inputs.
+    return _build_standalone_ns2(args, source, 'fefw', 'FortunesWeave', 'zero')
+
+
 def check_nup(source):
-    """The game of a .nup, from its package table (#2333); only Ocarina of Time 2.0.0 and Bananza 3.2.0 are built from one."""
+    """The game of a .nup, from its package table (#2333); Ocarina of Time 2.0.0, Bananza 3.2.0 and Fortune's Weave 1.1.1 are built from one."""
     from tools import nup_title
     try:
         title, versions = nup_title.read(source)
@@ -3469,8 +3499,9 @@ def check_nup(source):
     if not nup_title.builds(title, versions):
         have = ', '.join(nup_title.version_name(v, title) for v in versions)
         raise BuildError(f'{source.name}: title {title} version {have}; only Ocarina of Time '
-                         f'{nup_title.version_name(nup_title.OOT_VERSION)} and Donkey Kong Bananza 3.2.0 '
-                         f'(v{nup_title.BANANZA_VERSION}) are built from a .nup')
+                         f'{nup_title.version_name(nup_title.OOT_VERSION)}, Donkey Kong Bananza 3.2.0 '
+                         f'(v{nup_title.BANANZA_VERSION}) and Fire Emblem: Fortune\'s Weave 1.1.1 '
+                         f'(v{nup_title.FEFW_VERSION}) are built from a .nup')
     return title
 
 
@@ -3480,7 +3511,11 @@ def main(argv):
         from tools import nup_title
         source = args.game.expanduser().resolve()
         title = check_nup(source)
-        return build_oot(args, source) if title == nup_title.OOT_TITLE else main_ns2(args, source)
+        if title == nup_title.OOT_TITLE:
+            return build_oot(args, source)
+        if title == nup_title.FEFW_TITLE:
+            return build_fefw(args, source)
+        return main_ns2(args, source)
     if args.game.expanduser().is_dir():   # a Switch 2 dump folder
         return main_ns2(args, args.game.expanduser().resolve())
     if not args.keys:

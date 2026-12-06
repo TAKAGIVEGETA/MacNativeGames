@@ -174,12 +174,12 @@ class GameTDBCoverSources(unittest.TestCase):
     def test_the_ids_live_in_one_place_for_catalog_games(self):
         table = swift_table()
         games = catalog()
-        self.assertEqual(len(games), 24, games)
+        self.assertEqual(len(games), 25, games)
         self.assertTrue(table)
         self.assertEqual(sorted(set(table) - set(games)), [], 'every key is a GameCatalog game')
         for game, gid in table.items():
             self.assertRegex(gid, r'^[A-Z0-9]{5}$', game)
-        for switch2 in ('oot', 'dkb', 'pkp'):   # GameTDB has no Switch 2 game
+        for switch2 in ('oot', 'dkb', 'pkp', 'fefw'):   # GameTDB has no Switch 2 game
             self.assertNotIn(switch2, table)
         # boxed releases only: an eShop entry's cover is GameTDB's eShop template, not a box (user 2026-12-02 on
         # Octopath Traveler 0's BPRWA: "这个图片 不行"); these are the eShop entries of games in the Launcher
@@ -210,11 +210,12 @@ class GameTDBCoverSources(unittest.TestCase):
         self.assertIn('timeoutInterval: timeout', download)
         self.assertRegex(download, r'static let timeout: TimeInterval = 15\b')
 
-    def test_the_link_gametdb_asks_for_is_on_the_home_page(self):
-        strings = (SOURCES / 'Strings.swift').read_text()
-        self.assertIn('static let coversCredit = s("Covers: GameTDB", "封面：GameTDB")', strings)
-        self.assertIn('Link(T.coversCredit, destination: GameTDB.site)', (SOURCES / 'HomePage.swift').read_text())
-        self.assertIn('static let site = URL(string: "https://www.gametdb.com")!', DOWNLOAD.read_text())
+    def test_the_home_page_names_no_cover_source(self):
+        # user 2026-12-04, of the "封面：GameTDB" line under the title: "都删掉 这个提示" (the public and the private Launcher)
+        for name in ('HomePage.swift', 'Strings.swift'):
+            text = (SOURCES / name).read_text()
+            self.assertNotIn('coversCredit', text, name)
+            self.assertNotIn('封面：GameTDB', text, name)
 
 
 if __name__ == '__main__':
