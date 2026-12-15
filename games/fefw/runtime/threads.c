@@ -206,6 +206,23 @@ static int64_t block_inner(thr_t *t, int kind, int64_t ns);
 #define ALL_CORES ((1ull << NCORE) - 1)   /* 7 on the Switch, 0x3f on the Switch 2 */
 static thr_t *g_core_owner[NCORE];
 static thr_t *g_core_wait;
+/* A yield takes G only when a thread waits for a core (2026-12-11). Horizon's yield hands the core to a waiting thread of
+   equal or higher priority and, with none waiting, does nothing; the game's workers poll with runs of yields (Tears of
+   the Kingdom NS2: 12 workers, its main thread's first leaf function was __psynch_mutexwait), and every yield took G, the
+   lock of every core hand-over, wait and wake. The look is racy, as the spin waits' (g_core_wait changes only under G): a
+   waiter queued just after it is seen at the next yield, as one queued just after the lock was let go always was.
+   TOTK_YIELD_LOCK=1 takes G at every yield again, to compare ("flag yield_lock 1" where the scheduler takes flags). */
+static int g_yield_lock = -1;
+static int yield_takes_lock(void) {
+    int every = __atomic_load_n(&g_yield_lock, __ATOMIC_RELAXED);
+    if (every < 0) {
+        const char *e = getenv("TOTK_YIELD_LOCK");
+        every = e && !strcmp(e, "1");
+        if (every) fprintf(stderr, "[threads] TOTK_YIELD_LOCK=1: a yield takes the scheduler lock every time\n");
+        __atomic_store_n(&g_yield_lock, every, __ATOMIC_RELAXED);
+    }
+    return every || __atomic_load_n(&g_core_wait, __ATOMIC_RELAXED) != NULL;
+}
 static uint64_t g_core_wait_all_ns, g_core_wait_all_n;   // all guest threads' waits in core_take (holding G; dm_core_wait_stats)
 static int g_cores_on = -1;
 static int cores_enabled(void) { if (g_cores_on < 0) g_cores_on = getenv("TOTK_FREE_CORES") ? 0 : 1; return g_cores_on; }
@@ -632,6 +649,12 @@ static void preempt_signal(int sig, siginfo_t *si, void *context) {
 #endif
 /* "flag <name> <v>" lines for the scheduler (input.c, TOTK_INPUT_FILE); 1 when the name is one of these. */
 int runtime_thread_flag(const char *name, int v) {
+    if (!strcmp(name, "yield_lock")) {   /* 1: a yield takes G every time, as before 2026-12-11; 0: only when a thread waits for a core */
+        __atomic_store_n(&g_yield_lock, v != 0, __ATOMIC_RELAXED);
+        fprintf(stderr, "[threads] [flag] yield_lock = %d (a yield takes the scheduler lock %s)\n", v != 0,
+                v ? "every time" : "only when a thread waits for a core");
+        return 1;
+    }
 #ifdef GAME_BOTW
     if (!strcmp(name, "kick_filter")) {
         atomic_store(&g_kick_filter, v != 0);
@@ -778,6 +801,7 @@ extern _Noreturn void runtime_thread_leave(const uint64_t *host_context,void *ar
 uint32_t (*dm_thread_tick_fn)(void);   // 取当前游戏拍；diag.c 初始化时登记（单测不登记，拍号记 0） | Gets the current game tick; registered when diag.c initializes (unit tests do not register it, the tick number is recorded as 0)
 void crash_thread_init(void);
 void guest_thread_init(void);   // thread.c：每线程 TSD 槽（门、x18、TLS、TLR）唯一设置点 | thread.c: the single place that sets the per-thread TSD slots (gate, x18, TLS, TLR)
+void guest_thread_set_handle(uint32_t handle);   // loader.c: Horizon/SDK 22 CurrentThreadHandle at TLR+0x110
 __attribute__((weak)) void runtime_hle_stack_set(uintptr_t top) { (void)top; }   // standalone thread probe: no host-stack switch
 static void *thread_main(void *p) {
     thr_t *t = p;
@@ -788,6 +812,7 @@ static void *thread_main(void *p) {
     t->mport = pthread_mach_thread_np(pthread_self());
 
     guest_thread_init();
+    guest_thread_set_handle(t->handle);
     pthread_mutex_lock(&G); while (!t->started) pthread_cond_wait(&t->cv, &G); core_take(t); pthread_mutex_unlock(&G);
     { volatile char marker = 0; runtime_hle_stack_set((uintptr_t)&marker - 1024); }   // host services of this thread run below this frame
     dm_thread_enter(t->entry, t->arg, t->stack_top,t->host_context);   // 不返回：客体须经 ExitThread 退出 | Does not return: the guest must exit through ExitThread
@@ -835,6 +860,7 @@ uint32_t svc_thread_main_init(void) {
     g_main_handle = t->handle;
 #endif
     pthread_setspecific(g_keythr, t);
+    guest_thread_set_handle(t->handle);
     qos_class_t qc = QOS_CLASS_UNSPECIFIED; int rp = 0;
     pthread_get_qos_class_np(pthread_self(), &qc, &rp); t->qos = (uint32_t)qc;
     return t->handle;
@@ -876,7 +902,7 @@ static void core_table(void) {
     int ap_on=g_async_preempt==1;
 #endif
     pthread_mutex_unlock(&G);
-    fprintf(stderr,"[core-table] last %.0f ms; mask: bit 0-2 = virtual cores 0-2\n",span);
+    fprintf(stderr,"[core-table] last %.0f ms; mask: bit 0-%d = virtual cores 0-%d\n",span,NCORE-1,NCORE-1);
     { uint64_t sp = atomic_load_explicit(&g_spin_passes, memory_order_relaxed); if (sp) fprintf(stderr, "[core-table] spin-wait gate passes so far: %llu, core hand-offs %llu%s\n", (unsigned long long)sp, (unsigned long long)atomic_load_explicit(&g_spin_handoffs, memory_order_relaxed), spin_on() ? "" : " (TOTK_SPIN=0: the core is kept)"); }
 #ifndef GAME_BOTW
     if (ap_on) fprintf(stderr,"[core-table] asynchronous preemption so far: %llu signals, %llu cores given up in the handler, %llu refused (host code), "
@@ -1064,10 +1090,13 @@ int svc_thread(int num, uint64_t *regs) {
             uint64_t y0 = now_ns();
             if (me && me->nsvc != me->yrun_svc + 1) me->yrun_ns = y0;   // another SVC since the last yield: a new run
             if (me) me->yrun_svc = me->nsvc;
-            pthread_mutex_lock(&G);   // Horizon yield: hand the core to a waiting thread of equal or higher priority
-            int give = 0; for (thr_t *w = g_core_wait; w && !give; w = w->cnext) give = me->cur_core >= 0 && core_allowed(w, me->cur_core) && w->prio <= me->prio;
-            if (give) { core_put(me); core_take(me); }
-            pthread_mutex_unlock(&G);
+            int give = 0;   // Horizon yield: hand the core to a waiting thread of equal or higher priority
+            if (yield_takes_lock()) {   // only when a thread waits for a core
+                pthread_mutex_lock(&G);
+                for (thr_t *w = g_core_wait; w && !give; w = w->cnext) give = me->cur_core >= 0 && core_allowed(w, me->cur_core) && w->prio <= me->prio;
+                if (give) { core_put(me); core_take(me); }
+                pthread_mutex_unlock(&G);
+            }
             uint64_t backoff = !give && me ? yield_backoff_ns(y0 - me->yrun_ns) : 0;
             if (backoff) {   // a long poll: sleep with the core given up, as SleepThread(ns) does
                 pthread_mutex_lock(&G); core_put(me); pthread_mutex_unlock(&G);

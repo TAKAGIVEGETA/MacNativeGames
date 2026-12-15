@@ -25,7 +25,9 @@ int mfxup_enabled(void);   /* fefw_mfx_up.m (TOTK_MFX_UPSCALE): whether the spat
 /* No frame-step patch for DKB/Pokopia; FEFW syncs GraphicsManager::target_fps (+0x1dc) to live FPS for inlined 60/fps consumers. */
 void runtime_frame_step_pin(double ms) { (void)ms; }
 #ifdef GAME_FEFW
+#include "aspect_math.h"
 static _Atomic(uint8_t *) g_fefw_main_base;
+static _Atomic uint32_t *fefw_aspect_cell;   /* [0] = inv_aspect (1/r), [1] = aspect r (0 = game 16:9) */
 extern int nvn_fefw_host_paced_rate(void) __attribute__((weak_import));
 
 void runtime_frame_step_update(uint64_t now_ns) {
@@ -235,7 +237,17 @@ int runtime_output_size_set(unsigned w,unsigned h) {
 int runtime_output_res_toggle(void) { return 0; }
 int runtime_output_mode_cycle(void) { return 0; }
 int runtime_aspect_toggle(void) { return 0; }
-float runtime_aspect_now(void) { return 0; }
+float runtime_aspect_now(void) {
+#if defined(GAME_FEFW) && !TARGET_OS_IPHONE
+    if (!fefw_aspect_cell) return 0;
+    uint32_t b = atomic_load(&fefw_aspect_cell[1]);
+    float f;
+    memcpy(&f, &b, 4);
+    return f;
+#else
+    return 0;
+#endif
+}
 int runtime_aspect_step(void) { return -1; }   /* the settings panel selects the ratio */
 void runtime_aspect_view(double w, double h) { (void)w; (void)h; }
 #ifdef GAME_FEFW
@@ -287,12 +299,23 @@ int runtime_output_mode_set(int mode) { (void)mode; return 0; }
 int runtime_output_native(int mode, unsigned *w, unsigned *h) { (void)mode; (void)w; (void)h; return 0; }
 #endif
 int runtime_aspect_set_ratio(float r) {
-#if defined(GAME_DKB) || defined(GAME_POKOPIA) || defined(GAME_FEFW)
+#if defined(GAME_DKB) || defined(GAME_POKOPIA)
     if(!isfinite(r)||r<0.5f||r>8)return 0;
     uint64_t s=runtime_output_size_current();unsigned w,h=(unsigned)(s>>32),mw,mh;
     if(!runtime_output_res(&mw,&mh))return 0;
     if(!ns2_aspect_size(r,h,mw,mh,&w,&h))return 0;
     return runtime_output_size_set(w,h);
+#elif defined(GAME_FEFW) && !TARGET_OS_IPHONE
+    if (!fefw_aspect_cell || !isfinite(r) || r < 0.5f || r > 8.0f) return 0;
+    float v = fabsf(r - 16.0f / 9.0f) < 0.002f ? 0.0f : r;
+    float inv = v > 0 ? 1.0f / v : 0.0f;
+    uint32_t bi, br;
+    memcpy(&bi, &inv, 4);
+    memcpy(&br, &v, 4);
+    atomic_store(&fefw_aspect_cell[0], bi);
+    atomic_store(&fefw_aspect_cell[1], br);
+    fprintf(stderr, "[fefw] aspect ratio %g\n", v ? v : 16.0 / 9.0);
+    return 1;
 #else
     (void)r;return 0;
 #endif
@@ -300,16 +323,23 @@ int runtime_aspect_set_ratio(float r) {
 /* TOTK's VR and camera-distance hooks (zeldaVR, the settings panel) are left to their weak defaults (zeldaVR/gfx/vr_defaults.c):
    no sites in a Switch 2 game, so VR and the camera row stay off. */
 float runtime_aspect_ratio(void) {
-#if defined(GAME_DKB) || defined(GAME_POKOPIA) || defined(GAME_FEFW)
+#if defined(GAME_DKB) || defined(GAME_POKOPIA)
     unsigned w,h;if(!atomic_load(&output_page)||!runtime_output_res(&w,&h))return 0;
     uint64_t s=runtime_output_size_current();return (unsigned)(s>>32)?(float)(unsigned)s/(unsigned)(s>>32):0;
+#elif defined(GAME_FEFW) && !TARGET_OS_IPHONE
+    if (!fefw_aspect_cell) return 0;
+    float r = runtime_aspect_now();
+    return r > 0 ? r : 16.0f / 9.0f;
 #else
     return 0;
 #endif
 }
 float runtime_aspect_start(void) {
-#if defined(GAME_DKB) || defined(GAME_POKOPIA) || defined(GAME_FEFW)
+#if defined(GAME_DKB) || defined(GAME_POKOPIA)
     return output_start_h?(float)output_start_w/output_start_h:0;
+#elif defined(GAME_FEFW) && !TARGET_OS_IPHONE
+    double a = aspect_parse(getenv("TOTK_ASPECT"));
+    return a > 0 ? (float)a : 0;
 #else
     return 0;
 #endif
@@ -329,10 +359,8 @@ static unsigned excl_acquire(uint8_t *code, size_t n, int write) {
     return done;
 }
 
-#if defined(GAME_DKB) || defined(GAME_POKOPIA)
-/* Shared PC-relative instruction encoder for Bananza/Pokopia resolution patches.
-   FEFW has no site patches yet (stage 2), so keep this helper out of GAME_FEFW
-   builds to avoid -Werror,-Wunused-function. */
+#if defined(GAME_DKB) || defined(GAME_POKOPIA) || defined(GAME_FEFW)
+/* Shared PC-relative instruction encoder for Bananza/Pokopia resolution and FEFW aspect patches. */
 /* The game's maximum framebuffer getters and its gsys creation argument are
    distinct inputs. The former allocates the canvas, the latter selects the
    active mode's extent and output scale. Both must describe the requested size. */
@@ -464,7 +492,7 @@ static void patch_pokopia_display(Module *m) {
     memcpy(m->base+stub,code,sizeof code);memcpy(m->base+site,&jump,4);
 #endif
     uint32_t resize[POKOPIA_RESIZE_WORDS];const uint64_t resize_site=0x22d648,resize_stub=stub+64;
-    pokopia_resize_code(resize,(uintptr_t)m->base+resize_stub,(uintptr_t)m->base+page,(uintptr_t)m->base+resize_site+4);
+    pokopia_resize_code(resize,(uintptr_t)m->base+resize_stub,(uintptr_t)m->base+page,(uintptr_t)m->base+resize_site+4,0);
     jump=bananza_display_branch(resize_site,resize_stub);memcpy(&word,m->base+resize_site,4);
 #if TARGET_OS_IPHONE
     if(word!=jump||memcmp(m->base+resize_stub,resize,sizeof resize))runtime_fail("Pokopia native resize veneer not exported");
@@ -521,8 +549,18 @@ static void patch_pokopia_display(Module *m) {
 
 void runtime_game_patches(Module *m) {
     if (strcmp(m->name, "main")) runtime_fail("game patches expect the main module");
-    if (getenv("TOTK_PCHTXT") || getenv("TOTK_ASPECT"))
-        fprintf(stderr, "[totk] %s: TOTK_PCHTXT and TOTK_ASPECT are not supported; ignored\n", GAME_NAME);
+    if (getenv("TOTK_PCHTXT")
+#ifndef GAME_FEFW
+        || getenv("TOTK_ASPECT")
+#endif
+    )
+        fprintf(stderr, "[totk] %s: TOTK_PCHTXT%s ignored\n", GAME_NAME,
+#ifndef GAME_FEFW
+                " and TOTK_ASPECT are not supported;"
+#else
+                " is not supported;"
+#endif
+        );
 #ifdef GAME_DKB
     patch_output_parameters(m);
 #elif defined(GAME_POKOPIA)
@@ -554,6 +592,129 @@ void runtime_game_patches(Module *m) {
         fprintf(stderr, "[totk] FEFW real-time clock: bypassed app::time::Manager::ComputeFrameStep floor clamp (0x180eef4); "
                         "clock hierarchy and weak child clocks untouched\n");
     }
+    /* wld::ClothModule (0xa6d454) reads Clock3.speed_scale (+0x9c, constant 1.0) and its Verlet solver (0xa68640)
+       assumes a fixed 30 Hz tick. Run smoothly every frame at native FPS by scaling:
+       - 0xa6d454: s0 = Clock3.step (+0xa0) * 0.5f (r = 1.0 at 30fps, 0.5 at 60fps, 0.25 at 120fps)
+       - 0xa687f0: linear damping keep = 1.0 - d * r (uses s6; q4 holds live pos across 0xa687ec..0xa687f8!)
+       - 0xa68800 / 0xa68998: gravity and wind scaled by r^2
+       - 0xa689a4: preserve inertia without re-multiplying by r (mov v1.16b, v2.16b)
+       - 0xa68a98: stiffness restoration s5 scaled by r^2 so snap-back does not accelerate at high FPS. */
+    {
+        const uint64_t stub = (m->text_end + 15) & ~15ULL;
+        const uint64_t text_page_end = (m->text_end + 0x3fffULL) & ~0x3fffULL;
+        const uint64_t s0 = stub, s1 = stub + 0x10, s2 = stub + 0x1c, s3 = stub + 0x30, s4 = stub + 0x40;
+        const uint32_t stubs[21] = {
+            /* s0 (0xa6d454): Clock3.step (+0xa0) * 0.5f -> tail-call 0xa6bc20 */
+            0xbd40a120u,                                              /* ldr  s0, [x9, #0xa0] */
+            0x1e2c1001u,                                              /* fmov s1, #0.5 */
+            0x1e210800u,                                              /* fmul s0, s0, s1 */
+            0x14000000u | (((uint32_t)((int64_t)(0xa6bc20 - (s0 + 12)) >> 2)) & 0x03ffffffu),
+            /* s1 (0xa687f0): 1.0 - damping * r (use dead s6; q4 is live pos!) */
+            0xbd4093e6u,                                              /* ldr    s6, [sp, #0x90] */
+            0x1f26b842u,                                              /* fnmsub s2, s2, s6, s14 */
+            0x14000000u | (((uint32_t)((int64_t)(0xa687f4 - (s1 + 8)) >> 2)) & 0x03ffffffu),
+            /* s2 (0xa68800): gravity_30 * r^2 (s4 is overwritten by movi v4 at 0xa68804) */
+            0x1e240821u,                                              /* fmul s1, s1, s4 */
+            0xbd4093e4u,                                              /* ldr  s4, [sp, #0x90] */
+            0x1e240884u,                                              /* fmul s4, s4, s4 */
+            0x1e240821u,                                              /* fmul s1, s1, s4 */
+            0x14000000u | (((uint32_t)((int64_t)(0xa68804 - (s2 + 16)) >> 2)) & 0x03ffffffu),
+            /* s3 (0xa68998): v2 += wind * r^2 (q1 is overwritten at 0xa689a0) */
+            0x3dc027e1u,                                              /* ldr  q1, [sp, #0x90] */
+            0x1e210821u,                                              /* fmul s1, s1, s1 */
+            0x4f811002u,                                              /* fmla v2.4s, v0.4s, v1.s[0] */
+            0x14000000u | (((uint32_t)((int64_t)(0xa6899c - (s3 + 12)) >> 2)) & 0x03ffffffu),
+            /* s4 (0xa68a98): stiffness s5 *= r^2; s2 = 1.0 - s5 */
+            0xbd4093e2u,                                              /* ldr  s2, [sp, #0x90] */
+            0x1e220842u,                                              /* fmul s2, s2, s2 */
+            0x1e2208a5u,                                              /* fmul s5, s5, s2 */
+            0x1e2539c2u,                                              /* fsub s2, s14, s5 */
+            0x14000000u | (((uint32_t)((int64_t)(0xa68a9c - (s4 + 16)) >> 2)) & 0x03ffffffu),
+        };
+        const struct { uint64_t off; uint32_t orig, patched; } cloth_sites[] = {
+            {0xa6d454, 0xbd409d20u, 0x14000000u | (((uint32_t)((int64_t)(s0 - 0xa6d454) >> 2)) & 0x03ffffffu)},
+            {0xa687f0, 0x1e2239c2u, 0x14000000u | (((uint32_t)((int64_t)(s1 - 0xa687f0) >> 2)) & 0x03ffffffu)},
+            {0xa68800, 0x1e240821u, 0x14000000u | (((uint32_t)((int64_t)(s2 - 0xa68800) >> 2)) & 0x03ffffffu)},
+            {0xa68998, 0x4e20d442u, 0x14000000u | (((uint32_t)((int64_t)(s3 - 0xa68998) >> 2)) & 0x03ffffffu)},
+            {0xa689a4, 0x4f819041u, 0x4ea21c41u},                     /* fmul v1.4s, v2.4s, v1.s[0] -> mov v1.16b, v2.16b */
+            {0xa68a98, 0x1e2539c2u, 0x14000000u | (((uint32_t)((int64_t)(s4 - 0xa68a98) >> 2)) & 0x03ffffffu)},
+        };
+        if (stub + sizeof stubs > text_page_end) runtime_fail("FEFW cloth patch stub exceeds text page padding");
+        if (TARGET_OS_IPHONE) {
+            for (unsigned i = 0; i < sizeof cloth_sites / sizeof *cloth_sites; i++) {
+                uint32_t w = 0; memcpy(&w, m->base + cloth_sites[i].off, 4);
+                if (w != cloth_sites[i].patched) runtime_fail("FEFW cloth patch not exported at build time");
+            }
+            if (memcmp(m->base + stub, stubs, sizeof stubs)) runtime_fail("FEFW cloth stub not exported at build time");
+        } else {
+            for (size_t k = 0; k < sizeof stubs; k++)
+                if (m->base[stub + k]) runtime_fail("FEFW cloth stub text padding in use");
+            for (unsigned i = 0; i < sizeof cloth_sites / sizeof *cloth_sites; i++) {
+                uint32_t orig = 0; memcpy(&orig, m->base + cloth_sites[i].off, 4);
+                if (orig != cloth_sites[i].orig) runtime_fail("FEFW cloth instruction differs from verified v131072");
+            }
+            memcpy(m->base + stub, stubs, sizeof stubs);
+            for (unsigned i = 0; i < sizeof cloth_sites / sizeof *cloth_sites; i++)
+                memcpy(m->base + cloth_sites[i].off, &cloth_sites[i].patched, 4);
+        }
+        fprintf(stderr, "[totk] FEFW cloth/hair physics: Verlet + stiffness scaling at stub %#llx\n",
+                (unsigned long long)stub);
+        /* Route B 3D camera aspect ratio: patch perspective builder (0xb51e38: fdiv s1, s1, s2, where s1 = h/w = 1/aspect).
+           Preserves NZCV flags (used by fcsel/csel at 0xb51e78/0xb51e88) and leaves 16:9 internal buffers untouched. */
+        const uint64_t page = (m->file_size + 0x3fffULL) & ~0x3fffULL;
+        if (page + 0x4000 != m->size) runtime_fail("FEFW aspect parameter page");
+        fefw_aspect_cell = (_Atomic uint32_t *)(m->base + page);
+        atomic_store(&fefw_aspect_cell[0], 0);
+        atomic_store(&fefw_aspect_cell[1], 0);
+        double req_aspect = aspect_parse(getenv("TOTK_ASPECT"));
+        if (req_aspect < 0) runtime_fail("TOTK_ASPECT must be <w>:<h>, <w>x<h> or a ratio between 0.5 and 8");
+        if (req_aspect > 0) runtime_aspect_set_ratio((float)req_aspect);
+        const uint64_t aspect_site = 0xb51e38;
+        const uint64_t aspect_stub = stub + 0x60;
+        const uint32_t aspect_code[6] = {
+            0x1e221821u,                                              /* fdiv s1, s1, s2 */
+            output_adrp(16, (uintptr_t)m->base + aspect_stub + 4, (uintptr_t)m->base + page),
+            0xb9400210u,                                              /* ldr  w16, [x16, #0] */
+            0x34000050u,                                              /* cbz  w16, +8 (done) */
+            0x1e270201u,                                              /* fmov s1, w16 */
+            0x14000000u | (((uint32_t)((int64_t)((aspect_site + 4) - (aspect_stub + 20)) >> 2)) & 0x03ffffffu),
+        };
+        const uint32_t aspect_jump = 0x14000000u | (((uint32_t)((int64_t)(aspect_stub - aspect_site) >> 2)) & 0x03ffffffu);
+        if (aspect_stub + sizeof aspect_code > text_page_end) runtime_fail("FEFW aspect stub exceeds text page padding");
+        if (TARGET_OS_IPHONE) {
+            uint32_t w = 0; memcpy(&w, m->base + aspect_site, 4);
+            if (w != aspect_jump || memcmp(m->base + aspect_stub, aspect_code, sizeof aspect_code))
+                runtime_fail("FEFW aspect patch not exported at build time");
+        } else {
+            for (size_t k = 0; k < sizeof aspect_code; k++)
+                if (m->base[aspect_stub + k]) runtime_fail("FEFW aspect stub text padding in use");
+            uint32_t orig = 0; memcpy(&orig, m->base + aspect_site, 4);
+            if (orig != 0x1e221821u) runtime_fail("FEFW perspective aspect instruction differs from verified v131072");
+            memcpy(m->base + aspect_stub, aspect_code, sizeof aspect_code);
+            memcpy(m->base + aspect_site, &aspect_jump, 4);
+        }
+        fprintf(stderr, "[totk] FEFW 3D camera aspect: stub %#llx -> %#llx (TOTK_ASPECT=%.4f)\n",
+                (unsigned long long)aspect_site, (unsigned long long)aspect_stub,
+                runtime_aspect_now() > 0 ? runtime_aspect_now() : 16.0 / 9.0);
+    }
+    /* PhysX PxScene::simulate dispatchers (0xda1f48 async task, 0x14cfdbc sync step) hardcode
+       (1/30.0f) * Clock3.speed_scale (+0x9c). Change 1/30.0f (0x3d088889) to 1/60.0f (0x3c888889)
+       and read Clock3.step (+0xa0): identical at 30 fps (step=2.0), 1x real time at 60/120/uncapped. */
+    {
+        static const struct { uint64_t off; uint32_t orig, patched; } physx_patch[] = {
+            {0xda1f48,  0x72a7a109u, 0x72a79109u},   /* movk w9, #0x3d08, lsl #16 -> #0x3c88 (1/60.0f) */
+            {0xda1f5c,  0xbd409d21u, 0xbd40a121u},   /* ldr  s1, [x9, #0x9c]      -> #0xa0 (Clock3.step) */
+            {0x14cfdbc, 0x72a7a108u, 0x72a79108u},   /* movk w8, #0x3d08, lsl #16 -> #0x3c88 (1/60.0f) */
+            {0x14cfdd0, 0xbd409d01u, 0xbd40a101u},   /* ldr  s1, [x8, #0x9c]      -> #0xa0 (Clock3.step) */
+        };
+        for (unsigned i = 0; i < sizeof physx_patch / sizeof *physx_patch; i++) {
+            uint32_t orig = 0;
+            memcpy(&orig, m->base + physx_patch[i].off, 4);
+            if (orig != physx_patch[i].orig) runtime_fail("FEFW PhysX step instruction differs from verified v131072");
+            memcpy(m->base + physx_patch[i].off, &physx_patch[i].patched, 4);
+        }
+        fprintf(stderr, "[totk] FEFW PhysX step: scaled PxScene::simulate to Clock3.step/60 (0xda1f48, 0x14cfdbc)\n");
+    }
     /* Leave the quality-preset apply instructions unmodified (ldp w9,w10,[x8,#8]) so render and output sizes
        are always read from the live preset objects updated in ns2_host.c for both native and MetalFX modes. */
     {
@@ -578,8 +739,10 @@ void runtime_game_patches(Module *m) {
         }
 #if !TARGET_OS_IPHONE
         /* The render-target pool (#4, flags 0xa1 at main+0x646f88) ships sized at 0x3f000000 (1008 MiB),
-           which overflows (~1.2-1.4 GiB needed) once full-resolution Native 4K targets allocate and makes
-           NumberLineAllocator::Allocate return -1 (pool-1). Double it to 0x7e000000 (2016 MiB < 2 GiB). */
+           which overflows (~1.2-1.4 GiB needed) once 4K targets allocate and makes NumberLineAllocator::Allocate
+           return -1 (pool-1) -> black tile/line artifacts. Because runtime_output_mode_set() lets the user
+           switch dynamically from 720p/1080p/2K to 4K at any time, always double pool #4 to 0x7e000000
+           (2016 MiB < 2 GiB); flags=0xa1 is CPU_NO_ACCESS so unused virtual pages cost zero physical memory. */
         memcpy(&orig, m->base + 0x646f88, 4);
         if (orig != 0x52a7e009u) runtime_fail("FEFW render-target pool size instruction differs from verified v131072");
         {

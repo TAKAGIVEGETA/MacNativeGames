@@ -7,6 +7,7 @@
 #include "autoload.h"
 #include "runtime.h"
 #include "fs_host.h"
+#include "handle_close.h"   /* the closes of files and directories (PR #2564) */
 #include "game_version.h"
 #include <dirent.h>
 #include <errno.h>
@@ -46,6 +47,9 @@ typedef struct { int fd, mode, save; } File;   /* save: on a save-data mount (co
 typedef struct { DIR *dir; char path[1024]; int mode; } Dir;
 static Mount mounts[16];
 static File files[NFILES];
+/* Whether each file slot is open, and what each file and directory slot last held (handle_close.h): a host file can
+   have descriptor 0, so a free file slot is not "fd 0". */
+static HandleNote file_notes[NFILES], dir_notes[NDIRS];
 static Dir dirs[NDIRS];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static char profile[1024], save_root[1024], device_save_root[1024];
@@ -272,7 +276,7 @@ static unsigned commit(const char *name) {
     for (int i = 0; i < 16; i++) if (mounts[i].kind && !strcmp(mounts[i].name, name)) { found = 1; save = mounts[i].kind == M_SAVE; }
     pthread_mutex_unlock(&lock);
     if (!found) return R_PATH_NOT_FOUND;
-    for (int i = 0; i < NFILES; i++) { pthread_mutex_lock(&lock); int fd = files[i].fd; pthread_mutex_unlock(&lock); if (fd > 0) fcntl(fd, F_FULLFSYNC); }
+    for (int i = 0; i < NFILES; i++) { pthread_mutex_lock(&lock); int fd = file_notes[i].open ? files[i].fd : -1; pthread_mutex_unlock(&lock); if (fd >= 0) fcntl(fd, F_FULLFSYNC); }
     if (save && !(getenv("TOTK_PROBE_NEGATIVE") && atoi(getenv("TOTK_PROBE_NEGATIVE")) == 23)) atomic_store(&save_dirty, 0);   /* 23: probe-save's negative control */
     if (save && !use_dm_save) runtime_cloud_save_changed();   /* a complete save: copied to the sync folder shortly */
     return 0;
@@ -281,8 +285,8 @@ static unsigned commit(const char *name) {
 /* ---------- files ---------- */
 static File *file_of(uint64_t h, int *fd, int *mode) {
     if (h < FILE_BASE || h >= FILE_BASE + NFILES) return NULL;
-    pthread_mutex_lock(&lock); File *f = &files[h - FILE_BASE]; int v = f->fd; if (fd) *fd = f->fd; if (mode) *mode = f->mode; pthread_mutex_unlock(&lock);
-    return v > 0 ? f : NULL;
+    pthread_mutex_lock(&lock); File *f = &files[h - FILE_BASE]; int v = file_notes[h - FILE_BASE].open; if (fd) *fd = f->fd; if (mode) *mode = f->mode; pthread_mutex_unlock(&lock);
+    return v ? f : NULL;
 }
 void runtime_fs_log(const char *what, const char *path);
 /* Fortune's Weave: per-handle read accounting for Map/Tex bntx archives — if only the header arrives while the
@@ -349,8 +353,8 @@ static unsigned open_file(uint64_t *out, const char *path, int mode) {
     if (fd < 0) return errno_result();
     runtime_autoload_save_file_opened(path);   /* TOTK_AUTOLOAD: a slot's caption.sav starts the presses, its progress.sav ends them */
     pthread_mutex_lock(&lock);
-    for (int i = 0; i < NFILES; i++) if (files[i].fd <= 0) {
-        files[i] = (File){fd, mode, save_writer}; *out = FILE_BASE + (uint64_t)i; pthread_mutex_unlock(&lock);
+    for (int i = 0; i < NFILES; i++) if (!file_notes[i].open) {
+        files[i] = (File){fd, mode, save_writer}; handle_note_open(&file_notes[i], path); *out = FILE_BASE + (uint64_t)i; pthread_mutex_unlock(&lock);
         if (save_writer) { atomic_fetch_add(&save_writers, 1); save_touched(); }
         return 0;
     }
@@ -362,7 +366,30 @@ static unsigned read_file(uint64_t *out, uint64_t h, int64_t offset, void *buffe
     if (!(mode & OPEN_READ)) return R_OPEN_MODE;
     dm_guest_write_prepare(buffer, (size_t)size);
     uint64_t done = 0;
-    while (done < size) { ssize_t n = pread(fd, (uint8_t *)buffer + done, (size_t)(size - done), offset + (off_t)done); if (n < 0) runtime_fail("host save read failure"); if (!n) break; done += (uint64_t)n; }
+    while (done < size) {
+        size_t chunk = (size_t)(size - done);
+        uint8_t *dst = (uint8_t *)buffer + done;
+        off_t off = offset + (off_t)done;
+        ssize_t n; int efault_retries = 0;
+        for (;;) {
+            n = pread(fd, dst, chunk, off);
+            if (n >= 0) break;
+            if (errno == EINTR) continue;
+            if (errno == EFAULT) {
+                dm_guest_write_prepare(dst, chunk);
+                if (efault_retries++ == 0) continue;
+                uint8_t stage[65536]; size_t sub = chunk < sizeof stage ? chunk : sizeof stage;
+                do { n = pread(fd, stage, sub, off); } while (n < 0 && errno == EINTR);
+                if (n > 0) { memcpy(dst, stage, (size_t)n); break; }
+                if (n == 0) break;
+            }
+            fprintf(stderr, "[totk] host save read error: errno=%d (%s) off=%lld done=%llu/%llu\n",
+                errno, strerror(errno), (long long)off, (unsigned long long)done, (unsigned long long)size);
+            runtime_fail("host save read failure");
+        }
+        if (!n) break;
+        done += (uint64_t)n;
+    }
     *out = done; return 0;
 }
 static unsigned read_options(uint64_t *out, uint64_t h, int64_t off, void *buf, uint64_t size, const void *options) { (void)options; return read_file(out, h, off, buf, size); }
@@ -378,7 +405,12 @@ static unsigned write_file(uint64_t h, int64_t offset, const void *buffer, uint6
         static int delay_ms = -1; if (delay_ms < 0) { const char *e = getenv("TOTK_SAVE_WRITE_DELAY_MS"); delay_ms = e ? atoi(e) : 0; }
         if (delay_ms > 0) usleep((useconds_t)delay_ms * 1000);   /* tests only: slow saves down so a window close lands in the middle of one */
     }
-    while (done < size) { ssize_t n = pwrite(fd, (const uint8_t *)buffer + done, (size_t)(size - done), offset + (off_t)done); if (n <= 0) runtime_fail("host save write failure"); done += (uint64_t)n; }
+    while (done < size) {
+        ssize_t n;
+        do { n = pwrite(fd, (const uint8_t *)buffer + done, (size_t)(size - done), offset + (off_t)done); } while (n < 0 && errno == EINTR);
+        if (n <= 0) { fprintf(stderr, "[totk] host save write error: errno=%d (%s)\n", errno, strerror(errno)); runtime_fail("host save write failure"); }
+        done += (uint64_t)n;
+    }
     if (option && (*option & 1)) fcntl(fd, F_FULLFSYNC);
     return 0;
 }
@@ -396,8 +428,13 @@ static unsigned set_file_size(uint64_t h, int64_t size) {
 static unsigned flush_file(uint64_t h) { int fd; if (!file_of(h, &fd, NULL)) return R_INVALID_ARGUMENT; fcntl(fd, F_FULLFSYNC); return 0; }
 static void close_file(uint64_t h) {
     if (runtime_romfs_handle(h)) { runtime_romfs_close(h); return; } BOTW_AOC_CLOSE(h)
-    if (!file_of(h, NULL, NULL)) runtime_fail("close invalid file handle");
-    pthread_mutex_lock(&lock); int fd = files[h - FILE_BASE].fd, save = files[h - FILE_BASE].save; files[h - FILE_BASE].fd = 0; pthread_mutex_unlock(&lock);
+    if (h < FILE_BASE || h >= FILE_BASE + NFILES) handle_close_fail("close invalid file handle", h, NULL, 0);
+    pthread_mutex_lock(&lock);   /* the check and the release under one lock (PR #2564) */
+    HandleNote *note = &file_notes[h - FILE_BASE];
+    if (!note->open) { HandleNote was = *note; pthread_mutex_unlock(&lock); handle_close_fail("close invalid file handle", h, was.held, was.closer); }
+    int fd = files[h - FILE_BASE].fd, save = files[h - FILE_BASE].save;
+    files[h - FILE_BASE].fd = -1; handle_note_close(note);
+    pthread_mutex_unlock(&lock);
     close(fd);
     if (save) { save_touched(); atomic_fetch_sub(&save_writers, 1); }
 }
@@ -431,7 +468,7 @@ static unsigned open_directory(uint64_t *out, const char *path, int mode) {
     char p[1100]; unsigned r = host_path(path, p, sizeof p); if (r) return r; if (!out || mode < 1 || mode > 3) return R_INVALID_ARGUMENT;
     DIR *d = opendir(p); if (!d) return errno_result();
     pthread_mutex_lock(&lock);
-    for (int i = 0; i < NDIRS; i++) if (!dirs[i].dir) { dirs[i].dir = d; dirs[i].mode = mode; strcpy(dirs[i].path, p); *out = DIR_BASE + (uint64_t)i; pthread_mutex_unlock(&lock); return 0; }
+    for (int i = 0; i < NDIRS; i++) if (!dirs[i].dir) { dirs[i].dir = d; dirs[i].mode = mode; strcpy(dirs[i].path, p); handle_note_open(&dir_notes[i], path); *out = DIR_BASE + (uint64_t)i; pthread_mutex_unlock(&lock); return 0; }
     pthread_mutex_unlock(&lock); runtime_fail("host directory handle table full");
 }
 static unsigned read_directory(int64_t *count, DirectoryEntry *out, uint64_t h, int64_t max) {
@@ -448,9 +485,12 @@ static unsigned read_directory(int64_t *count, DirectoryEntry *out, uint64_t h, 
     *count = n; return 0;
 }
 static void close_directory(uint64_t h) {
-    if (runtime_romfs_dir_handle(h)) { runtime_romfs_close_dir(h); return; }
-    if (h < DIR_BASE || h >= DIR_BASE + NDIRS || !dirs[h - DIR_BASE].dir) runtime_fail("close invalid directory handle");
-    pthread_mutex_lock(&lock); closedir(dirs[h - DIR_BASE].dir); dirs[h - DIR_BASE].dir = NULL; pthread_mutex_unlock(&lock);
+    /* RomFS folders (romfs.c), open or not, so a second close of one says so; host folders start at DIR_BASE */
+    if (h >= 0x200000000ULL && h < DIR_BASE) { runtime_romfs_close_dir(h); return; }
+    if (h < DIR_BASE || h >= DIR_BASE + NDIRS) handle_close_fail("close invalid directory handle", h, NULL, 0);
+    pthread_mutex_lock(&lock); Dir *d = &dirs[h - DIR_BASE]; HandleNote *note = &dir_notes[h - DIR_BASE];   /* one lock (PR #2564) */
+    if (!d->dir) { HandleNote was = *note; pthread_mutex_unlock(&lock); handle_close_fail("close invalid directory handle", h, was.held, was.closer); }
+    closedir(d->dir); d->dir = NULL; handle_note_close(note); pthread_mutex_unlock(&lock);
 }
 /* The fs priority only orders I/O inside the system fs process; host I/O is unordered. */
 static void set_priority(int priority) { (void)priority; }
