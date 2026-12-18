@@ -237,10 +237,10 @@ static void clarity_palette_install(Module *m) {
         0x21caef0, 0x21cb25c
     };
     const size_t env_orig = 0x694f1c, big_orig = 0x6a3ccc;
-    const size_t pad_base = (m->text_end + 15) & ~15ULL;
+    const size_t pad_base = PAD_V143_BASE(m);
     const size_t env_stub = pad_base + PAD_V143_CLARITY_ENV;
     const size_t big_stub = pad_base + PAD_V143_CLARITY_BIG;
-    if (env_stub + 16 > m->ro_off || big_stub + 16 > m->ro_off)
+    if (!PAD_V143_TAIL_FITS(m) || env_stub + 16 > pad_base + PAD_V143_SIZE || big_stub + 16 > pad_base + PAD_V143_SIZE)
         runtime_fail("clarity palette: no veneer space");
     for (unsigned i = 0; i < sizeof env_calls / sizeof *env_calls; i++) {
         uint32_t expected = 0x94000000u | ((uint32_t)((int64_t)env_orig - env_calls[i]) / 4 & 0x03ffffff);
